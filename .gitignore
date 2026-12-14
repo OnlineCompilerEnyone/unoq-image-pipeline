@@ -1,0 +1,6 @@
+/work/
+/cache/
+/dist/
+__pycache__/
+*.pyc
+*.part

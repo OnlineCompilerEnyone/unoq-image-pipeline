@@ -1,0 +1,10 @@
+#!/bin/sh
+# Print the build provenance of this image.
+set -eu
+
+if [ -r /etc/buildinfo ]; then
+    cat /etc/buildinfo
+else
+    echo "no /etc/buildinfo found" >&2
+    exit 1
+fi

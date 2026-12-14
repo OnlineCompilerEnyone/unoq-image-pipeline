@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+      - name: Static checks
+        run: ./tests/lint.sh
+
+  plan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve the pinned upstream release
+        run: ./build.sh --plan
+
+  # Full builds need ~30 GiB free, sudo for loop mounts, and arm64 binfmt.
+  # Enable on a self-hosted runner with:
+  #   Settings -> Variables -> FULL_BUILD=true
+  build:
+    if: github.event_name == 'workflow_dispatch' && vars.FULL_BUILD == 'true'
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static binfmt-support zstd e2fsprogs
+      - name: Build
+        run: sudo ./build.sh
+      - name: Verify
+        run: sudo ./tests/verify-image.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unoq-image
+          path: |
+            dist/*.tar.zst
+            dist/*.sha256
+            dist/info.json
+            dist/SHA256SUMS

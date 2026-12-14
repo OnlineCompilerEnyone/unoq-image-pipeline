@@ -1,0 +1,10 @@
+# Packages installed into the image with apt-get.
+# One package per line; blank lines and lines starting with '#' are ignored.
+#
+# Keep this list small and explicit. Do not add a blanket `apt-get upgrade`
+# here: the official image is a vendor-tested package set.
+#
+# Examples:
+# htop
+# jq
+# curl
