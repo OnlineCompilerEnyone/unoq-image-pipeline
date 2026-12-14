@@ -31,8 +31,10 @@ echo "==> checksum"
 (cd "$(dirname "$ARTIFACT")" && sha256sum -c "$(basename "$ARTIFACT").sha256")
 
 echo "==> archive layout"
-tar -tf "$ARTIFACT" >/dev/null
-tar -tf "$ARTIFACT" | grep -q "/${ROOTFS_PARTITION}$" ||
+listing="$(mktemp)"
+trap 'rm -f "$listing"' EXIT
+tar -tf "$ARTIFACT" >"$listing"
+grep -q "/${ROOTFS_PARTITION}$" "$listing" ||
     {
         echo "rootfs partition not found in archive" >&2
         exit 1
