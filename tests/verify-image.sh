@@ -12,9 +12,12 @@ cd "$(dirname "$0")/.."
 # shellcheck source=../config/build.conf
 source config/build.conf
 
+WORK_DIR="${WORK_DIR:-work}"
+DIST_DIR="${DIST_DIR:-dist}"
+
 ARTIFACT="${1:-}"
-if [ -z "$ARTIFACT" ] && [ -d dist ]; then
-    ARTIFACT="$(find dist -maxdepth 1 -type f -name '*.tar.zst' -printf '%T@ %p\n' |
+if [ -z "$ARTIFACT" ] && [ -d "$DIST_DIR" ]; then
+    ARTIFACT="$(find "$DIST_DIR" -maxdepth 1 -type f -name '*.tar.zst' -printf '%T@ %p\n' |
         sort -nr | awk 'NR==1 {print $2}')"
 fi
 [ -n "$ARTIFACT" ] && [ -f "$ARTIFACT" ] || {

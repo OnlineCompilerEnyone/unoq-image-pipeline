@@ -41,6 +41,14 @@ jobs:
           ls -l /proc/sys/fs/binfmt_misc/
           test -e /proc/sys/fs/binfmt_misc/qemu-aarch64
 
+      - name: Cache upstream archive
+        uses: actions/cache@v4
+        with:
+          path: cache
+          # config/build.conf pins both version and sha256; changing either
+          # produces a new cache key.
+          key: unoq-upstream-${{ hashFiles('config/build.conf') }}
+
       - name: Build image
         run: ./build.sh
 
