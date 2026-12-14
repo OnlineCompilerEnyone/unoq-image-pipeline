@@ -12,9 +12,9 @@ It does **not** rebuild the distro from source. The UNO Q boot chain
 pipeline keeps the official boot chain and partition layout and only replaces
 the ext4 root filesystem.
 
-> Status: scaffold. `bash -n`, `--list` and `--plan` are verified; a full build
-> has not been run in this checkout (it needs ~30 GiB free, sudo for loop
-> mounts, and arm64 binfmt). Run it on a build host before trusting it.
+> Status: the full pipeline has been run end-to-end on a GitHub-hosted
+> Ubuntu 26.04 runner (see the Actions tab). A local build still needs
+> ~30 GiB free, sudo for loop mounts, and arm64 binfmt.
 
 ## Why not pi-gen or debos?
 
@@ -141,7 +141,29 @@ silently follow `latest`: it can lag the `releases` array.
 Avoid `apt-get upgrade` here: the official image is a vendor-tested package
 set. Install only what you need.
 
-## Output and flashing
+## Output and artifact
+
+Every build writes to `dist/`:
+
+```
+dist/unoq-product-20261109-806.tar.zst
+dist/unoq-product-20261109-806.tar.zst.sha256
+dist/info.json
+dist/SHA256SUMS
+```
+
+The standard CI output is the `unoq-image` Actions artifact. It contains the
+whole `dist/` directory (the 2.5 GB image plus metadata), uses
+`compression-level: 0` because the image is already zstd-compressed, and is
+kept for 30 days. Download it with:
+
+```bash
+gh run download <run-id> -n unoq-image
+```
+
+Actions artifacts are limited to 10 GiB each; the current image is well below
+that. GitHub Release assets are limited to 2 GiB per file, so publishing the
+image as a release asset requires splitting it (see `docs/design.md`).
 
 The tar layout is unchanged, so the result can be flashed with Arduino's tool:
 
@@ -159,21 +181,18 @@ ARDUINO_FLASHER_ADDITIONAL_URLS=http://127.0.0.1:8000/info.json \
 
 ## CI
 
-`.github/workflows/ci.yml` runs lint and `--plan` on GitHub-hosted runners.
-The full build is gated behind a `FULL_BUILD=true` repository variable and a
-self-hosted runner (it needs disk, sudo and binfmt).
+- `.github/workflows/ci.yml` runs lint and `--plan` on GitHub-hosted runners.
+  Its optional build job is gated behind `FULL_BUILD=true` and a self-hosted
+  runner.
+- `.github/workflows/full-build.yml` runs the whole pipeline on a
+  GitHub-hosted runner (manual dispatch, or push to `test/full-build`) and
+  uploads `dist/` as the `unoq-image` artifact.
+- The upstream 2.8 GB archive is cached with `actions/cache`, keyed by
+  `config/build.conf` (which pins version and sha256).
 
-## Publishing this repo to GitHub
+## Repository
 
-`gh` is not logged in in this environment, so the repo was initialized locally
-only. To create and push it:
-
-```bash
-git add -A
-git commit -m "Initial UNO Q image pipeline"
-gh auth login
-gh repo create unoq-image-pipeline --private --source=. --push
-```
+<https://github.com/OnlineCompilerEnyone/unoq-image-pipeline>
 
 ## Safety and legal notes
 

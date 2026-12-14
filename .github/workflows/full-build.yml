@@ -69,11 +69,23 @@ jobs:
           cat dist/info.json
           cat dist/SHA256SUMS
 
-      - name: Upload metadata
+      - name: Check artifact size
+        run: |
+          bytes=$(stat -c%s dist/*.tar.zst)
+          echo "image bytes: ${bytes}"
+          # Actions artifacts are limited to 10 GiB each.
+          test "${bytes}" -lt $((10 * 1024 * 1024 * 1024))
+
+      - name: Upload image artifact
         uses: actions/upload-artifact@v4
         with:
-          name: unoq-image-metadata
+          name: unoq-image
           path: |
+            dist/*.tar.zst
             dist/info.json
             dist/SHA256SUMS
             dist/*.sha256
+          # The tarball is already zstd-compressed; do not recompress it.
+          compression-level: 0
+          retention-days: 30
+          if-no-files-found: error
