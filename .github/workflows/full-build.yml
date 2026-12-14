@@ -1,0 +1,63 @@
+name: Full build (hosted runner)
+
+# Test workflow for the whole pipeline on a GitHub-hosted runner.
+# It needs ~30 GiB free after cleanup, loop mounts, and arm64 binfmt.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - test/full-build
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /usr/share/swift /usr/local/.ghcup /opt/az || true
+          sudo docker image prune -af || true
+          df -h /
+          avail_gib=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          echo "available: ${avail_gib} GiB"
+          test "${avail_gib}" -ge 25
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static binfmt-support zstd e2fsprogs
+          sudo mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true
+          sudo systemctl restart systemd-binfmt 2>/dev/null || true
+          sudo update-binfmts --enable qemu-aarch64 2>/dev/null || true
+          ls -l /proc/sys/fs/binfmt_misc/
+          test -e /proc/sys/fs/binfmt_misc/qemu-aarch64
+
+      - name: Build image
+        run: ./build.sh
+
+      - name: Verify image
+        run: ./tests/verify-image.sh
+
+      - name: Show result
+        run: |
+          df -h /
+          ls -lh dist/
+          cat dist/info.json
+          cat dist/SHA256SUMS
+
+      - name: Upload metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: unoq-image-metadata
+          path: |
+            dist/info.json
+            dist/SHA256SUMS
+            dist/*.sha256
