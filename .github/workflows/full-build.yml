@@ -15,6 +15,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    env:
+      # Faster repack for CI. Image content is unaffected; release builds
+      # should use the config default (19).
+      ZSTD_LEVEL: 12
 
     steps:
       - uses: actions/checkout@v4
@@ -32,7 +36,10 @@ jobs:
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
+          # The runner image ships a Microsoft apt repo that intermittently
+          # returns 403 and breaks `apt-get update`; we do not need it.
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* || true
+          sudo apt-get update -o Acquire::Retries=3
           # Ubuntu 26.04 renamed the static qemu package: qemu-user-static is
           # a virtual package, qemu-user-binfmt is the installable one.
           sudo apt-get install -y qemu-user-binfmt zstd e2fsprogs
