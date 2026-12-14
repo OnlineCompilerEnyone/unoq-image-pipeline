@@ -180,13 +180,19 @@ headers (`linux-headers-<kver>` from the Arduino apt repo), so the modules'
 `vermagic` matches the kernel the image boots. It needs network on the host
 for the git fetch and inside the chroot for `apt-get`.
 
-Build dependencies are installed inside the chroot: `gcc`, `make`,
-`libc6-dev`, `cpp`, `device-tree-compiler`, `kmod` and
-`linux-headers-<kver>` for each kernel, plus any `CPQ_BUILD_PACKAGES`.
-`libc6-dev` is pinned to the installed `libc6` version when apt carries that
-exact version; otherwise it is installed unpinned with a warning. When
-`CPQ_KEEP_BUILD_DEPS=yes` is not set, the stage purges the packages it added
-again (`gcc`, `make`, `libc6-dev`, `cpp`, `device-tree-compiler`,
+The pinned commit is patched with the small backports under
+`stages/25-cardputerzeroq/patches/` before the build. Currently this is the
+7.2.11 `pm4125_codec_free` guard against a repeated `hw_free` on a
+DAPM-driven route change; applied patches are recorded as `CPQ_PATCHES` in
+`/etc/buildinfo`.
+
+Build dependencies are installed inside the chroot: `gcc`, `make`, `cpp`,
+`device-tree-compiler`, `kmod` and `linux-headers-<kver>` for each kernel,
+plus any `CPQ_BUILD_PACKAGES`. `libc6-dev` is deliberately not installed:
+kernel modules only need gcc and the kernel headers, gcc merely recommends
+`libc6-dev`, and pulling it would upgrade the image's `libc6` to a newer
+Debian version. When `CPQ_KEEP_BUILD_DEPS=yes` is not set, the stage purges
+the packages it added again (`gcc`, `make`, `cpp`, `device-tree-compiler`,
 `linux-headers-<kver>` and `CPQ_BUILD_PACKAGES`) so the image stays clean;
 `kmod` is kept if the stage installed it because `depmod`, `modinfo` and
 `modprobe` are runtime tools. With `CPQ_KEEP_BUILD_DEPS=yes` everything is
@@ -208,8 +214,10 @@ Installed for each built kernel `<kver>`:
 - `/lib/modules/<kver>/updates/cardputerzeroq-audio/`: `snd-soc-pm4125.ko`
   and `snd-soc-wcd-mbhc.ko` (same module names as the in-tree codecs, so
   `updates/` takes precedence and overrides them).
-- `/boot/firmware/overlays/`: `cardputerzeroq-overlay.dtbo`,
-  `tca8418_m5stack.dtbo` and `jd9852a.dtbo`.
+- `/boot/firmware/overlays/`: `cardputerzeroq-overlay.dtbo` and
+  `jd9852a.dtbo`. (`install-tca8418` also builds a Raspberry Pi-only
+  `tca8418_m5stack.dtbo`; the stage removes it because the QRB2210 keypad
+  node is in `cardputerzeroq-overlay.dts`.)
 - udev rules `/etc/udev/rules.d/99-cardputerzeroq-keyboard.rules` and
   `99-cardputer-zero-keyboard.rules`; keymap
   `/usr/share/keymaps/tca8418_keypad_m5stack_keymap.map`.
@@ -221,7 +229,7 @@ Installed for each built kernel `<kver>`:
 - Upstream Python tools (`m5hub_main_probe.py`, `m5io_hubdev.py`,
   `m5io_hub_ota.py`) in `/usr/local/bin/`.
 
-The stage appends `CPQ_REPO`, `CPQ_COMMIT` and `CPQ_KVERS` to
+The stage appends `CPQ_REPO`, `CPQ_COMMIT`, `CPQ_KVERS` and `CPQ_PATCHES` to
 `/etc/buildinfo`.
 
 > **DT overlay caveat:** the QRB2210 boot flow does not dynamically load

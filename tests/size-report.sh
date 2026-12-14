@@ -75,7 +75,7 @@ report="$DIST_DIR/size-report.txt"
     echo "## CardputerZeroQ"
     echo "-- /etc/buildinfo"
     if [ -f "$MNT/etc/buildinfo" ]; then
-        grep -E '^(PRODUCT|UPSTREAM_VERSION|CPQ_REPO|CPQ_COMMIT|CPQ_KVERS)=' \
+        grep -E '^(PRODUCT|UPSTREAM_VERSION|CPQ_REPO|CPQ_COMMIT|CPQ_KVERS|CPQ_PATCHES)=' \
             "$MNT/etc/buildinfo" 2>/dev/null | sort || true
     else
         echo "missing /etc/buildinfo"

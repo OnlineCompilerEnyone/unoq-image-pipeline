@@ -27,20 +27,10 @@ read -r -a kvers <<<"$KVERS"
 dpkg-query -W -f='${binary:Package} ${Version}\n' | sort >/tmp/cpq-pkgs-before
 apt-get update
 
-# Pin libc6-dev to the installed libc6 so apt does not upgrade libc6. If the
-# apt sources no longer carry that exact version, fall back to an unpinned
-# install; the package-change report below shows any preinstalled package that
-# got upgraded as a side effect.
-libc_ver="$(dpkg-query -W -f='${Version}' libc6)"
-libc6_dev_avail="$(apt-cache madison libc6-dev 2>/dev/null |
-    awk -v want="$libc_ver" '$3 == want { found = 1 } END { print found ? "yes" : "no" }')"
-if [ "$libc6_dev_avail" = "yes" ]; then
-    libc6_dev="libc6-dev=$libc_ver"
-else
-    warn "libc6-dev=$libc_ver is not in the apt sources; installing unpinned"
-    libc6_dev="libc6-dev"
-fi
-build_pkgs=(gcc make "$libc6_dev" cpp device-tree-compiler kmod)
+# Kernel modules only need gcc, the kernel headers and binutils. gcc merely
+# recommends libc6-dev, which --no-install-recommends skips; installing it
+# would drag in a newer libc6 and upgrade the vendor glibc package set.
+build_pkgs=(gcc make cpp device-tree-compiler kmod)
 for kver in "${kvers[@]}"; do
     build_pkgs+=("linux-headers-$kver")
 done
@@ -84,8 +74,8 @@ build_for_kernel() {
     # Start from clean trees so a previous kernel's objects are not reused.
     clean_objects CardputerZeroQ tca8418-1.0 jd9852a
 
-    # install-tca8418 also installs the keymap, its udev rule and
-    # tca8418_m5stack.dtbo into $OVERLAYDIR.
+    # install-tca8418 also installs the keymap, its udev rule and a
+    # tca8418_m5stack.dtbo (a Raspberry Pi overlay, removed below).
     log "M5IO-HUB modules + TCA8418 keyboard"
     make -C CardputerZeroQ "-j$NPROC" "${mk[@]}" module
     make -C CardputerZeroQ "${mk[@]}" EXTRADIR="$extradir/m5io" \
@@ -127,6 +117,10 @@ make -C CardputerZeroQ ARCH=arm64 KERNELDIR="/usr/src/linux-headers-${kvers[0]}"
     OVERLAYDIR="$OVERLAYDIR" ROOTFSPATH= install-dtbs
 # Built by `make -C jd9852a install`; its Makefile does not install it.
 install -D -m 0644 jd9852a/jd9852a.dtbo "$OVERLAYDIR/jd9852a.dtbo"
+# install-tca8418 copied a Raspberry Pi overlay (brcm,bcm2837, targets
+# &gpio/&m5ioe1); the QRB2210 keypad node lives in cardputerzeroq-overlay.dts,
+# so do not ship a .dtbo that cannot be merged into this board's DTB.
+rm -f "$OVERLAYDIR/tca8418_m5stack.dtbo"
 ls -l "$OVERLAYDIR"
 
 log "udev rules, uapi header"

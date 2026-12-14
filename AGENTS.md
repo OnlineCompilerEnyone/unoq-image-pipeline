@@ -33,10 +33,11 @@ DTB and boot entries are vendor-owned and must stay untouched.
 - `stages/20-customize/{packages.list,files/,post-install.sh}`: the main
   places for product customization (the CardputerZeroQ driver stack is
   installed by stage 25).
-- `stages/25-cardputerzeroq/{run.sh,build-in-chroot.sh}`: fetches the pinned
-  `m5stack-linux-dtoverlays` `cpQ` source on the host, mounts the rootfs,
-  and builds/installs the CardputerZeroQ driver stack inside the arm64
-  chroot. `build-in-chroot.sh` only runs inside the image chroot.
+- `stages/25-cardputerzeroq/{run.sh,build-in-chroot.sh,patches/}`: fetches
+  the pinned `m5stack-linux-dtoverlays` `cpQ` source on the host, applies
+  the local backports in `patches/`, mounts the rootfs, and
+  builds/installs the CardputerZeroQ driver stack inside the arm64 chroot.
+  `build-in-chroot.sh` only runs inside the image chroot.
 - `tests/`: `lint.sh` (static), `verify-image.sh` (artifact checks),
   `verify-driver.sh` (rootfs driver checks, needs root), `size-report.sh`
   (rootfs size + driver inventory, needs root).
@@ -92,18 +93,19 @@ chroot (`apt-get`); both are available on the hosted runner.
    the arm64 chroot. The boot kernel from `info.json` must always be built,
    `depmod` must run, and every installed `.ko` must pass the `vermagic` check.
 8. Keep build-only toolchain packages out of the default image: stage 25
-   purges the packages it added (`gcc`, `make`, `libc6-dev`, `cpp`,
+   purges the packages it added (`gcc`, `make`, `cpp`,
    `device-tree-compiler`, `linux-headers-*`, `CPQ_BUILD_PACKAGES`) unless
    `CPQ_KEEP_BUILD_DEPS=yes`. `kmod` is kept if the stage installed it because
-   depmod/modinfo/modprobe are runtime tools. `libc6-dev` is pinned to the
-   installed `libc6` when apt carries that exact version; otherwise it falls
-   back to an unpinned install and warns.
+   depmod/modinfo/modprobe are runtime tools. Do not add `libc6-dev` to the
+   default build dependencies: gcc only recommends it, installing it upgrades
+   the image's glibc, and kernel module builds do not need libc headers.
 9. Never touch the vendor kernel, DTB, boot chain, boot entries or partition
    layout. Stage 25 only adds files to the rootfs; do not merge the DTB or add
    boot entries.
 10. Keep the driver source pinned. Bump `CPQ_REF` together with a verified
-    build; `CPQ_REPO`, `CPQ_COMMIT` and `CPQ_KVERS` are appended to
-    `/etc/buildinfo`.
+    build. Local backports live in `stages/25-cardputerzeroq/patches/` and
+    must be recorded; `CPQ_REPO`, `CPQ_COMMIT`, `CPQ_KVERS` and
+    `CPQ_PATCHES` are appended to `/etc/buildinfo`.
 
 ## Stage contract
 
@@ -188,9 +190,17 @@ chroot (`apt-get`); both are available on the hosted runner.
 - `CPQ_KEEP_BUILD_DEPS=yes` keeps `gcc`, `make` and `linux-headers-*` in the
   image (larger rootfs) for on-device rebuilds; the default `no` purges the
   stage-added build packages except runtime `kmod`.
-- If the apt sources do not carry the installed `libc6` version, stage 25
-  installs `libc6-dev` unpinned and warns; a preinstalled package may then be
-  upgraded as a side effect (the stage reports any such changes).
+- Stage 25 deliberately does not install `libc6-dev`: gcc only recommends it
+  and installing it upgrades the image's `libc6` (a preinstalled vendor
+  package). If a future module needs user-space libc headers, add `libc6-dev`
+  through `CPQ_BUILD_PACKAGES` and expect a glibc upgrade; the stage reports
+  any preinstalled package whose version changed.
+- The pinned driver source carries a small 7.2.11 backport for the PM4125
+  audio override (`pm4125_codec_free` hw_free guard). Re-check patches when
+  bumping `CPQ_REF`; remove them once the upstream `cpQ` branch contains the
+  fix. The Raspberry Pi-only `tca8418_m5stack.dtbo` built by
+  `install-tca8418` is removed from `/boot/firmware/overlays/`; do not merge
+  it into the QRB2210 DTB.
 - Real acceptance needs hardware: flash, then check the serial console,
   network, SSH (host keys regenerated on first boot), App Lab and
   `unoq-product-info`; for CardputerZeroQ also check the hub, keyboard,

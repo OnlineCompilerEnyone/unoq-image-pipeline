@@ -48,11 +48,11 @@ provenance recorded in `/etc/buildinfo`.
    always includes the boot kernel from `info.json`, runs `depmod`, and fails
    if any installed `.ko`'s `vermagic` does not start with `<kver>`.
 7. **Build-only toolchain is purged.** Unless `CPQ_KEEP_BUILD_DEPS=yes`, the
-   stage removes the apt packages it added (`gcc`, `make`, `libc6-dev`,
-   `cpp`, `device-tree-compiler`, kernel headers, `CPQ_BUILD_PACKAGES`),
-   except `kmod`: depmod/modinfo/modprobe are runtime tools, so `kmod` stays
-   if the stage installed it. The image keeps no compiler or kernel headers
-   from the driver build.
+   stage removes the apt packages it added (`gcc`, `make`, `cpp`,
+   `device-tree-compiler`, kernel headers, `CPQ_BUILD_PACKAGES`), except
+   `kmod`: depmod/modinfo/modprobe are runtime tools, so `kmod` stays if the
+   stage installed it. The image keeps no compiler or kernel headers from
+   the driver build.
 8. **Vendor kernel, DTB and boot chain stay untouched.** Stage 25 only adds
    files to the ext4 rootfs. It never replaces the kernel or DTB, never
    regenerates U-Boot `boot.img`, never adds or edits boot entries, and never
@@ -96,8 +96,12 @@ branch `cpQ` at `CPQ_REF` on the host (only `modules/CardputerZeroQ`,
 `modules/tca8418-1.0` and `modules/jd9852a`; currently
 `50271c60eb4bc5222e6f5b09a6b872c711d5403c`) into
 `work/cardputerzeroq-src`. It resolves the commit, warns if `CPQ_REF` is not
-a full commit, and copies the modules tree into the chroot. Bump `CPQ_REF`
-only together with a verified build.
+a full commit, applies local backports from
+`stages/25-cardputerzeroq/patches/`, and copies the modules tree into the
+chroot. Bump `CPQ_REF` only together with a verified build. The only current
+backport is the 7.2.11 `pm4125_codec_free` guard against removing a stale
+SoundWire stream on a repeated `hw_free`; applied patches are recorded as
+`CPQ_PATCHES` in `/etc/buildinfo`.
 
 **Kernels.** The boot kernel is derived from the `KERNEL` field selected from
 `info.json` (`linux-image-7.2.11-arduino1+` → `7.2.11-arduino1+`). It is
@@ -108,12 +112,12 @@ boot kernel, or the stage fails before building.
 **Build inside the chroot.** The stage mounts the rootfs with `lib/chroot.sh`
 and runs `build-in-chroot.sh` inside the arm64 chroot:
 
-- Installs build-only dependencies with apt: `gcc`, `make`, `libc6-dev`
-  pinned to the installed `libc6` version when apt carries that exact
-  version (otherwise it installs unpinned with a warning), `cpp`,
+- Installs build-only dependencies with apt: `gcc`, `make`, `cpp`,
   `device-tree-compiler`, `kmod`, and `linux-headers-<kver>` for each kernel,
-  plus any packages in `CPQ_BUILD_PACKAGES`. If the install changes a
-  preinstalled package, the stage warns; it does not downgrade it.
+  plus any packages in `CPQ_BUILD_PACKAGES`. `libc6-dev` is intentionally not
+  installed: gcc only recommends it, and installing it would drag in a newer
+  `libc6` and upgrade the vendor glibc package set. If the install does
+  change a preinstalled package, the stage warns; it does not downgrade it.
 - Builds with the image's own compiler and headers, so vermagic matches the
   booting kernel. The upstream Makefiles default to `uname -r`, which inside
   the chroot is the build host's kernel, so `ARCH=arm64`, `KERNELDIR`,
@@ -135,7 +139,7 @@ and runs `build-in-chroot.sh` inside the arm64 chroot:
 | `/lib/modules/<kver>/extra/m5io/` | `m5io-hub-{core,gpio,i2c,spi,backlight,uart,ir}.ko` (7 modules) and `tca8418_keypad_m5stack.ko` |
 | `/lib/modules/<kver>/extra/` | `panel-elida-jd9852a.ko` |
 | `/lib/modules/<kver>/updates/cardputerzeroq-audio/` | `snd-soc-pm4125.ko`, `snd-soc-wcd-mbhc.ko` (same names as the in-tree codecs; `updates/` wins in depmod order) |
-| `/boot/firmware/overlays/` | `cardputerzeroq-overlay.dtbo`, `tca8418_m5stack.dtbo`, `jd9852a.dtbo` |
+| `/boot/firmware/overlays/` | `cardputerzeroq-overlay.dtbo`, `jd9852a.dtbo` (the Raspberry Pi-only `tca8418_m5stack.dtbo` built by `install-tca8418` is removed: the QRB2210 keypad node is in `cardputerzeroq-overlay.dts`) |
 | `/etc/udev/rules.d/` | `99-cardputerzeroq-keyboard.rules`, `99-cardputer-zero-keyboard.rules` |
 | `/usr/share/keymaps/` | `tca8418_keypad_m5stack_keymap.map` |
 | `/usr/include/linux/` | `m5io-hub-uapi.h` |
@@ -144,7 +148,7 @@ and runs `build-in-chroot.sh` inside the arm64 chroot:
 | `/usr/local/bin/` | `cpq-audio-gpio.sh`, `m5hub_main_probe.py`, `m5io_hubdev.py`, `m5io_hub_ota.py` |
 | `/etc/systemd/system/` | `cpq-audio-gpio.service` plus the `multi-user.target.wants/` symlink |
 
-`run.sh` appends `CPQ_REPO`, `CPQ_COMMIT` and `CPQ_KVERS` to
+`run.sh` appends `CPQ_REPO`, `CPQ_COMMIT`, `CPQ_KVERS` and `CPQ_PATCHES` to
 `/etc/buildinfo`.
 
 **DT overlay activation caveat.** The QRB2210 boot flow does not dynamically
@@ -205,11 +209,12 @@ and checks the CardputerZeroQ installation:
   `/etc/buildinfo`; each must have the modules under `extra/m5io/`,
   `extra/panel-elida-jd9852a.ko`, the audio overrides, matching `vermagic`
   and `modules.dep` entries; the boot kernel must be covered,
-- DTBOs, udev rules, keymap, UAPI header, audio UCM/WirePlumber files, the
-  GPIO service and its `multi-user.target.wants` symlink, executable
+- DTBOs (and that the Raspberry Pi-only `tca8418_m5stack.dtbo` is absent),
+  udev rules, keymap, UAPI header, audio UCM/WirePlumber files, the GPIO
+  service and its `multi-user.target.wants` symlink, executable
   `cpq-audio-gpio.sh`, `m5io_hubdev.py` and `m5io_hub_ota.py`,
-- `PRODUCT`, `UPSTREAM_VERSION`, `CPQ_REPO`, `CPQ_COMMIT` and `CPQ_KVERS` in
-  `/etc/buildinfo`,
+- `PRODUCT`, `UPSTREAM_VERSION`, `CPQ_REPO`, `CPQ_COMMIT`, `CPQ_KVERS` and
+  `CPQ_PATCHES` in `/etc/buildinfo`,
 - unless `CPQ_KEEP_BUILD_DEPS=yes`, that no `gcc`/`linux-headers-*` packages
   remain in dpkg status; leftover apt caches/lists are informational warnings.
 

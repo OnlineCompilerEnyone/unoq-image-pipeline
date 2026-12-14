@@ -72,6 +72,22 @@ for dir in "${SPARSE_DIRS[@]}"; do
 done
 log "Driver source: $CPQ_COMMIT"
 
+# Local backports on top of the pinned commit (kept small and recorded in
+# /etc/buildinfo so the built driver source stays reproducible).
+PATCHES=()
+for patch in "$STAGE_DIR"/patches/*.patch; do
+    [ -f "$patch" ] || continue
+    log "Applying $(basename "$patch")"
+    git -C "$SRC" apply --check "$patch"
+    git -C "$SRC" apply "$patch"
+    PATCHES+=("$(basename "$patch")")
+done
+if [ "${#PATCHES[@]}" -gt 0 ]; then
+    PATCH_LIST="${PATCHES[*]}"
+else
+    PATCH_LIST="none"
+fi
+
 # --- Build and install inside the chroot ------------------------------------
 MNT="$WORK_DIR/rootfs"
 trap 'chroot_teardown "$MNT"' EXIT
@@ -111,6 +127,7 @@ log "Recording driver provenance in /etc/buildinfo"
     printf 'CPQ_REPO=%s\n' "$CPQ_REPO_URL"
     printf 'CPQ_COMMIT=%s\n' "$CPQ_COMMIT"
     printf 'CPQ_KVERS=%s\n' "$KVERS"
+    printf 'CPQ_PATCHES=%s\n' "$PATCH_LIST"
 } | "${SUDO[@]}" tee -a "$MNT/etc/buildinfo" >/dev/null
 
 "${SUDO[@]}" sync

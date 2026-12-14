@@ -17,8 +17,9 @@
 #     snd-soc-wcd-mbhc.ko
 #   - every installed driver .ko has "<kver> " vermagic
 #   - /lib/modules/<kver>/modules.dep references the modules
-#   - DT overlays, udev rules, keymap, uapi header, audio UCM/WirePlumber/GPIO
-#     service, userspace tools and /etc/buildinfo provenance
+#   - DT overlays (and absence of the Raspberry Pi-only tca8418_m5stack.dtbo),
+#     udev rules, keymap, uapi header, audio UCM/WirePlumber/GPIO service,
+#     userspace tools and /etc/buildinfo provenance
 #   - unless CPQ_KEEP_BUILD_DEPS=yes: no gcc/linux-headers-* packages remain
 #     (parsed from /var/lib/dpkg/status)
 #
@@ -366,10 +367,14 @@ fi
 echo "==> DT overlays"
 for rel in \
     boot/firmware/overlays/cardputerzeroq-overlay.dtbo \
-    boot/firmware/overlays/tca8418_m5stack.dtbo \
     boot/firmware/overlays/jd9852a.dtbo; do
     check_file "$rel"
 done
+if [ -e "$MNT/boot/firmware/overlays/tca8418_m5stack.dtbo" ]; then
+    fail "unexpected Raspberry Pi-only overlay: /boot/firmware/overlays/tca8418_m5stack.dtbo"
+else
+    ok "no Raspberry Pi-only tca8418_m5stack.dtbo in overlays"
+fi
 
 echo "==> udev rules, keymap, uapi header"
 for rel in \
@@ -418,7 +423,7 @@ check_buildinfo() {
         return 0
     fi
     ok "/etc/buildinfo"
-    for key in PRODUCT UPSTREAM_VERSION CPQ_REPO CPQ_COMMIT CPQ_KVERS; do
+    for key in PRODUCT UPSTREAM_VERSION CPQ_REPO CPQ_COMMIT CPQ_KVERS CPQ_PATCHES; do
         val="$(awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' \
             "$file" 2>/dev/null || true)"
         expected=""
@@ -454,7 +459,7 @@ check_no_build_deps() {
     while IFS= read -r pkg; do
         [ -n "$pkg" ] || continue
         case "$pkg" in
-            gcc | linux-headers-* | gcc-[0-9]*)
+            gcc | linux-headers-* | gcc-[0-9]* | libc6-dev*)
                 case "$pkg" in
                     # Runtime libgcc support shipped by the Debian base image.
                     gcc-*-base) ;;
@@ -472,7 +477,7 @@ check_no_build_deps() {
     )
 
     if [ "${#bad[@]}" -eq 0 ]; then
-        ok "no gcc/linux-headers-* packages installed"
+        ok "no gcc/libc6-dev/linux-headers-* packages installed"
     else
         fail "build-only packages still installed: ${bad[*]}"
     fi
@@ -480,7 +485,7 @@ check_no_build_deps() {
 
 if [ "${CPQ_KEEP_BUILD_DEPS:-no}" = "yes" ]; then
     echo "==> build dependencies (CPQ_KEEP_BUILD_DEPS=yes)"
-    note "keeping gcc/linux-headers-* is requested; skipping absence check"
+    note "keeping build dependencies is requested; skipping absence check"
 else
     check_no_build_deps
 fi
