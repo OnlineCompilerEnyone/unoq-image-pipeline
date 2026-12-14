@@ -33,10 +33,11 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-user-static binfmt-support zstd e2fsprogs
+          # Ubuntu 26.04 renamed the static qemu package: qemu-user-static is
+          # a virtual package, qemu-user-binfmt is the installable one.
+          sudo apt-get install -y qemu-user-binfmt zstd e2fsprogs
           sudo mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true
           sudo systemctl restart systemd-binfmt 2>/dev/null || true
-          sudo update-binfmts --enable qemu-aarch64 2>/dev/null || true
           ls -l /proc/sys/fs/binfmt_misc/
           test -e /proc/sys/fs/binfmt_misc/qemu-aarch64
 
