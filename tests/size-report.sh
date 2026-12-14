@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
-# Produce a size report for the unpacked rootfs image. Runs on the build host
-# (needs root for the read-only loop mount) and is intended for CI.
+# Produce a size report for the unpacked rootfs and EFI System Partition
+# images. Runs on the build host (needs root for the read-only loop mounts)
+# and is intended for CI.
 #
 set -euo pipefail
 
@@ -12,21 +13,37 @@ source config/build.conf
 WORK_DIR="${WORK_DIR:-work}"
 DIST_DIR="${DIST_DIR:-dist}"
 ROOTFS_PARTITION="${ROOTFS_PARTITION:-disk-sdcard.img2}"
+ESP_PARTITION="${ESP_PARTITION:-disk-sdcard.img1}"
 
 img="$(find "$WORK_DIR/upstream" -type f -name "$ROOTFS_PARTITION" -print -quit 2>/dev/null || true)"
+esp_img="$(find "$WORK_DIR/upstream" -type f -name "$ESP_PARTITION" -print -quit 2>/dev/null || true)"
 [ -n "$img" ] || {
     echo "rootfs image not found under $WORK_DIR/upstream" >&2
     exit 1
 }
 
 MNT="$(mktemp -d)"
+ESP_MNT=""
 cleanup() {
+    if [ -n "${ESP_MNT:-}" ]; then
+        umount "$ESP_MNT" 2>/dev/null || true
+        rmdir "$ESP_MNT" 2>/dev/null || true
+    fi
     umount "$MNT" 2>/dev/null || true
     rmdir "$MNT" 2>/dev/null || true
 }
 trap cleanup EXIT
 
 mount -o loop,ro "$img" "$MNT"
+if [ -n "$esp_img" ]; then
+    esp_tmp="$(mktemp -d)"
+    if mount -o loop,ro "$esp_img" "$esp_tmp"; then
+        ESP_MNT="$esp_tmp"
+    else
+        echo "warning: could not mount ESP $esp_img" >&2
+        rmdir "$esp_tmp" 2>/dev/null || true
+    fi
+fi
 mkdir -p "$DIST_DIR"
 
 report="$DIST_DIR/size-report.txt"
@@ -111,6 +128,57 @@ report="$DIST_DIR/size-report.txt"
             printf 'missing %8s  %s\n' '-' "$rel"
         fi
     done | sort -k3 || true
+
+    echo
+    echo "## EFI boot"
+    if [ -n "${ESP_MNT:-}" ]; then
+        echo "-- ESP image: $(basename "$esp_img")"
+        ls -lh "$esp_img" 2>/dev/null || true
+        echo "-- loader/loader.conf"
+        if [ -f "$ESP_MNT/loader/loader.conf" ]; then
+            cat "$ESP_MNT/loader/loader.conf" 2>/dev/null || true
+        else
+            echo "missing /loader/loader.conf"
+        fi
+        echo "-- loader/entries"
+        find "$ESP_MNT/loader/entries" -maxdepth 1 -type f -name '*.conf' \
+            -printf '%f\n' 2>/dev/null | sort || true
+        echo "-- dtb/qcom/qrb2210-arduino-imola*.dtb*"
+        find "$ESP_MNT/dtb/qcom" -maxdepth 1 -type f \
+            -name 'qrb2210-arduino-imola*.dtb*' -printf '%f\n' 2>/dev/null | sort || true
+        echo "-- merged DTB properties"
+        dtb="$ESP_MNT/dtb/qcom/qrb2210-arduino-imola-cardputerzeroq.dtb"
+        if [ -f "$dtb" ]; then
+            if command -v fdtget >/dev/null 2>&1; then
+                while IFS='|' read -r node prop; do
+                    [ -n "$node" ] || continue
+                    val="$(fdtget "$dtb" "$node" "$prop" 2>/dev/null || echo '(error)')"
+                    printf '%s %s = %s\n' "$node" "$prop" "$val"
+                done <<'EOF'
+/soc@0/geniqup@4ac0000/spi@4a80000|status
+/soc@0/geniqup@4ac0000/i2c@4a80000|status
+/soc@0/geniqup@4ac0000/i2c@4a84000/encoder@58|status
+/soc@0/geniqup@4ac0000/spi@4a80000/spidev@0|compatible
+EOF
+            else
+                echo "fdtget unavailable"
+            fi
+        else
+            echo "missing merged DTB: qrb2210-arduino-imola-cardputerzeroq.dtb"
+        fi
+        echo "-- boot-mode script"
+        if [ -x "$MNT/usr/local/bin/cardputerzeroq-boot-mode" ]; then
+            size="$(stat -c '%s' "$MNT/usr/local/bin/cardputerzeroq-boot-mode" 2>/dev/null || echo '?')"
+            printf 'present %8s  %s\n' "$size" "usr/local/bin/cardputerzeroq-boot-mode"
+        else
+            echo "missing or not executable: /usr/local/bin/cardputerzeroq-boot-mode"
+        fi
+        echo "-- /etc/buildinfo (EFI)"
+        grep -E '^(CPQ_EFI_DTB|CPQ_EFI_ENTRY|CPQ_BOOT_TIMEOUT|CPQ_STOCK_ENTRY)=' \
+            "$MNT/etc/buildinfo" 2>/dev/null | sort || true
+    else
+        echo "ESP image not found or not mounted (${ESP_PARTITION:-disk-sdcard.img1})"
+    fi
 
     echo
     echo "## file count"

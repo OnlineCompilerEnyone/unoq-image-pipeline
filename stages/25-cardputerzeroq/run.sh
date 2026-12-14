@@ -15,10 +15,13 @@
 #   - tca8418_keypad_m5stack.ko    /lib/modules/<kver>/extra/m5io/
 #   - panel-elida-jd9852a.ko       /lib/modules/<kver>/extra/
 #   - snd-soc-pm4125/wcd-mbhc.ko   /lib/modules/<kver>/updates/cardputerzeroq-audio/
-#   - DT overlays (.dtbo)          /boot/firmware/overlays/ (not loaded by the
-#                                  QRB2210 boot flow; see docs/design.md)
+#   - DT overlays (.dtbo)          /boot/firmware/overlays/ (merge inputs)
 #   - udev rules, keymap, uapi header, audio UCM/WirePlumber/GPIO service,
 #     userspace tools              /usr/local/bin/
+#
+# The boot kernel's stock DTB + video/sound overlay + CardputerZeroQ overlays
+# are merged into one complete DTB (QRB2210's systemd-boot flow does not load
+# .dtbo files) and copied to work/cardputerzeroq-efi/ for stage 26-efi-boot.
 #
 set -euo pipefail
 
@@ -51,6 +54,11 @@ fi
 # linux-image-7.2.11-arduino1+ -> 7.2.11-arduino1+. It must be installed.
 BOOT_KVER="${KERNEL#linux-image-}"
 [ -n "$BOOT_KVER" ] || die "cannot derive the kernel version from KERNEL=$KERNEL"
+
+# A failed earlier run must not leave a stale merged DTB that stage 26 could
+# install on a later --only 26-efi-boot run.
+EFI_WORK="$WORK_DIR/cardputerzeroq-efi"
+"${SUDO[@]}" rm -rf "$EFI_WORK"
 
 # --- Fetch the pinned driver source on the build host -----------------------
 SRC="$WORK_DIR/cardputerzeroq-src"
@@ -116,9 +124,17 @@ BUILD_DIR=/tmp/cardputerzeroq-build
 log "Building CardputerZeroQ drivers inside the chroot"
 chroot_run "$MNT" \
     KVERS="$KVERS" \
+    BOOT_KVER="$BOOT_KVER" \
     CPQ_KEEP_BUILD_DEPS="${CPQ_KEEP_BUILD_DEPS:-no}" \
     CPQ_BUILD_PACKAGES="${CPQ_BUILD_PACKAGES:-}" \
     /bin/bash "$BUILD_DIR/build-in-chroot.sh" "$BUILD_DIR"
+
+# Export the merged boot-kernel DTB for stage 26-efi-boot. It lives in the
+# chroot's build dir, so copy it to work/ before the build dir is removed.
+MERGED_DTB="$BUILD_DIR/efi/qrb2210-arduino-imola-cardputerzeroq.dtb"
+"${SUDO[@]}" install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "$EFI_WORK"
+"${SUDO[@]}" install -m 0644 -o "$(id -u)" -g "$(id -g)" \
+    "$MNT$MERGED_DTB" "$EFI_WORK/qrb2210-arduino-imola-cardputerzeroq.dtb"
 
 "${SUDO[@]}" rm -rf "$MNT$BUILD_DIR"
 

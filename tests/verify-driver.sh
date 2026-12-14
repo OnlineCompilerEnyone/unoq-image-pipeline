@@ -19,7 +19,8 @@
 #   - /lib/modules/<kver>/modules.dep references the modules
 #   - DT overlays (and absence of the Raspberry Pi-only tca8418_m5stack.dtbo),
 #     udev rules, keymap, uapi header, audio UCM/WirePlumber/GPIO service,
-#     userspace tools and /etc/buildinfo provenance
+#     userspace tools (including cardputerzeroq-boot-mode) and /etc/buildinfo
+#     provenance (driver and EFI boot keys)
 #   - unless CPQ_KEEP_BUILD_DEPS=yes: no gcc/linux-headers-* packages remain
 #     (parsed from /var/lib/dpkg/status)
 #
@@ -410,6 +411,7 @@ fi
 echo "==> userspace tools"
 check_executable "usr/local/bin/m5io_hubdev.py"
 check_executable "usr/local/bin/m5io_hub_ota.py"
+check_executable "usr/local/bin/cardputerzeroq-boot-mode"
 
 # --- Provenance -------------------------------------------------------------
 
@@ -423,7 +425,8 @@ check_buildinfo() {
         return 0
     fi
     ok "/etc/buildinfo"
-    for key in PRODUCT UPSTREAM_VERSION CPQ_REPO CPQ_COMMIT CPQ_KVERS CPQ_PATCHES; do
+    for key in PRODUCT UPSTREAM_VERSION CPQ_REPO CPQ_COMMIT CPQ_KVERS CPQ_PATCHES \
+        CPQ_EFI_DTB CPQ_EFI_ENTRY CPQ_BOOT_TIMEOUT CPQ_STOCK_ENTRY; do
         val="$(awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' \
             "$file" 2>/dev/null || true)"
         expected=""

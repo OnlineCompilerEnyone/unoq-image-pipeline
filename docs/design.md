@@ -2,14 +2,18 @@
 
 ## Goal
 
-Produce a product-specific UNO Q image while keeping the vendor boot chain,
-partition layout and Arduino user space. The only thing that changes is the
-ext4 root filesystem (and a small amount of metadata).
+Produce a product-specific UNO Q image while keeping the vendor bootloader,
+kernel, stock DTB, boot entries and partition layout. The pipeline modifies
+the ext4 root filesystem (`disk-sdcard.img2`) and the FAT32 ESP
+(`disk-sdcard.img1`).
 
 On top of that, the image carries the CardputerZeroQ driver stack (stage
 `25-cardputerzeroq`): kernel modules built against the image's own kernel,
 DT overlays, udev/keymap/UAPI files and the audio userspace glue, with
-provenance recorded in `/etc/buildinfo`.
+provenance recorded in `/etc/buildinfo`. Stage `26-efi-boot` activates the
+stack by installing a merged DTB and a second systemd-boot entry on the ESP
+and making it the default boot scheme while leaving the stock entry as the
+fallback.
 
 ## Non-goals
 
@@ -19,10 +23,11 @@ provenance recorded in `/etc/buildinfo`.
   the partition requires updating the QDL partition definition too.
 - Full OTA/A-B update design. That is a separate layer (RAUC, SWUpdate,
   Mender, or Arduino's own updater).
-- Activating the CardputerZeroQ device-tree overlays. The pipeline installs
-  `.dtbo` files under `/boot/firmware/overlays/` but keeps the vendor DTB
-  and boot entries untouched; merging a DTB and adding a boot entry that
-  references it is a separate step.
+- Replacing the vendor bootloader, kernel, stock DTB or stock boot entries.
+  Stage 26 only adds a new DTB file and a new systemd-boot entry and switches
+  `loader.conf` default/timeout; the stock scheme remains as the fallback.
+- MCU firmware (App/IAP/OTA images) and the spidev boot mode. Those are
+  separate upstream/manual steps.
 - Cross-compiling the CardputerZeroQ modules from the x86_64 build host. The
   headers package ships arm64 build tools, so the modules are built inside
   the arm64 chroot.
@@ -38,11 +43,15 @@ provenance recorded in `/etc/buildinfo`.
    are removed and regenerated before `ssh.service`, logs and apt caches are
    removed.
 4. **Provenance is recorded.** `/etc/buildinfo` contains the product name,
-   upstream version, upstream sha256 and build timestamp; when stage 25
-   runs, it also contains `CPQ_REPO`, `CPQ_COMMIT` and `CPQ_KVERS`.
+   upstream version, upstream sha256 and build timestamp; stage 25 appends
+   `CPQ_REPO`, `CPQ_COMMIT`, `CPQ_KVERS` and `CPQ_PATCHES`, and stage 26
+   appends `CPQ_EFI_DTB`, `CPQ_EFI_ENTRY`, `CPQ_BOOT_TIMEOUT` and
+   `CPQ_STOCK_ENTRY`.
 5. **Pinned inputs.** `UPSTREAM_VERSION` + `UPSTREAM_SHA256` are checked
    against `info.json`; a mismatch fails the build. `CPQ_REF` pins the
    CardputerZeroQ driver source; bump it together with a verified build.
+   Local backports live in `stages/25-cardputerzeroq/patches/` and are
+   recorded as `CPQ_PATCHES`.
 6. **Driver modules match the image kernel.** Stage 25 builds inside the
    arm64 chroot against `linux-headers-<kver>` from the image's apt repo,
    always includes the boot kernel from `info.json`, runs `depmod`, and fails
@@ -53,10 +62,25 @@ provenance recorded in `/etc/buildinfo`.
    `kmod`: depmod/modinfo/modprobe are runtime tools, so `kmod` stays if the
    stage installed it. The image keeps no compiler or kernel headers from
    the driver build.
-8. **Vendor kernel, DTB and boot chain stay untouched.** Stage 25 only adds
-   files to the ext4 rootfs. It never replaces the kernel or DTB, never
-   regenerates U-Boot `boot.img`, never adds or edits boot entries, and never
-   changes the partition layout.
+8. **Vendor bootloader, kernel, stock DTB and stock entries stay untouched.**
+   The pipeline never replaces `systemd-bootaa64.efi`, the boot kernel or the
+   stock DTB (`/dtb/qcom/qrb2210-arduino-imola.dtb` and its overlays), and
+   never edits the stock entries under `/loader/entries/`. Stage 26 only adds
+   `/dtb/qcom/qrb2210-arduino-imola-cardputerzeroq.dtb` and
+   `/loader/entries/cardputerzeroq.conf`, switches `loader.conf` to that
+   entry with `CPQ_EFI_TIMEOUT`, and installs `cardputerzeroq-boot-mode`. It
+   never regenerates U-Boot `boot.img` or changes the partition layout.
+9. **Merged DTB comes from the image's own DTB.** Stage 25 merges the boot
+   kernel's `/usr/lib/linux-image-<kver>/qcom/qrb2210-arduino-imola.dtb` with
+   `qrb2210-arduino-imola-video_sound-usbc.dtbo`, `cardputerzeroq-overlay.dtbo`
+   and `jd9852a.dtbo`, and fails unless the result enables SE0 SPI, disables
+   SE0 I2C and the ANX7625 encoder, binds `spidev@0` to `m5stack,m5io-hub`
+   and contains `elida,jd9852`. Stage 26 installs only this merged DTB.
+10. **Stock scheme remains selectable.** The stock boot-kernel entry stays in
+    place as the default-device-tree fallback. `loader.conf` selects the
+    driver entry by default with `timeout 0` (menu forced by holding a key),
+    and `cardputerzeroq-boot-mode {normal|driver|stock|status}` switches the
+    default on the device without depending on `/etc/machine-id`.
 
 ## Stage contract
 
@@ -69,7 +93,8 @@ provenance recorded in `/etc/buildinfo`.
 - `work/artifact.env`: `ARTIFACT`, `ARTIFACT_SHA256`, `VERSION`
 
 Stages run in sorted order: `00-fetch` → `10-extract` → `20-customize` →
-`25-cardputerzeroq` → `30-clean` → `40-repack` → `50-publish`.
+`25-cardputerzeroq` → `26-efi-boot` → `30-clean` → `40-repack` →
+`50-publish`.
 
 `25-cardputerzeroq` uses `lib/chroot.sh` for the mount/chroot lifecycle. It
 sources the helpers, loop-mounts the rootfs, binds `/dev`, `/dev/pts`,
@@ -80,8 +105,19 @@ trap calls `chroot_teardown`, which restores the replaced files and unmounts
 in reverse order. The stage needs network on the host (sparse git fetch of
 the pinned driver source into `work/cardputerzeroq-src`) and inside the
 chroot (`apt-get`). It writes no new state file; its output is the modified
-rootfs and the appended `/etc/buildinfo` lines. `CPQ_ENABLE=no` makes it
+rootfs, the appended `/etc/buildinfo` lines and the merged boot-kernel DTB
+handed to stage 26 in `work/cardputerzeroq-efi/`. `CPQ_ENABLE=no` makes it
 exit 0 without touching the image.
+
+`26-efi-boot` mounts two images: the ESP (`$(dirname "$ROOTFS_IMG")/$ESP_PARTITION`,
+usually `disk-sdcard.img1`) at `work/esp` and the rootfs (`ROOTFS_IMG`) at
+`work/rootfs`. Its EXIT trap unmounts both. It needs the merged DTB from
+stage 25 and also skips when `CPQ_ENABLE=no`. It derives the driver entry
+from the stock entry for the boot kernel (found via
+`/etc/kernel/entry-token` or by scanning entries), leaves the stock DTB and
+stock entries untouched, appends the `CPQ_EFI_*`/`CPQ_BOOT_TIMEOUT`/
+`CPQ_STOCK_ENTRY` lines to `/etc/buildinfo`, and is rerunnable with
+`--only 26-efi-boot`.
 
 Stages are individually rerunnable as long as the state files exist. The
 directories `work/`, `cache/` and `dist/` are git-ignored.
@@ -131,6 +167,9 @@ and runs `build-in-chroot.sh` inside the arm64 chroot:
   `apt-get clean`; build files under `/tmp/cardputerzeroq-build` are removed
   from the rootfs. With `CPQ_KEEP_BUILD_DEPS=yes` nothing is purged; the
   compiler and kernel headers are kept for on-device rebuilds.
+- Merges and validates the boot kernel's DTB from the image's own DTB and
+  overlays (see [EFI boot stage](#efi-boot-stage-26-efi-boot)), then exports
+  it to `work/cardputerzeroq-efi/` for stage 26.
 
 **Installed files.** For every `<kver>`:
 
@@ -151,17 +190,121 @@ and runs `build-in-chroot.sh` inside the arm64 chroot:
 `run.sh` appends `CPQ_REPO`, `CPQ_COMMIT`, `CPQ_KVERS` and `CPQ_PATCHES` to
 `/etc/buildinfo`.
 
-**DT overlay activation caveat.** The QRB2210 boot flow does not dynamically
-load `.dtbo` files. Installing the overlays under `/boot/firmware/overlays/`
-does not make `m5io-hub`, the TCA8418 keyboard or the JD9852A panel probe:
-the overlays must be merged into a complete DTB and a boot entry must point
-at that DTB. The stock boot entry has no `devicetree` line (the kernel uses
-the factory DTB passed by U-Boot), and the upstream deployment procedure
-installs a merged DTB under `/boot/efi/dtb/qcom/` plus a separate boot entry.
-The pipeline deliberately keeps the vendor kernel, DTB and boot chain
-untouched by invariant, so it builds and installs the modules and records
-provenance, and leaves DT activation as a separate step. The upstream
-`install-dtb` target can install a pre-merged DTB once one is produced.
+**Boot activation.** The QRB2210 boot flow does not dynamically load `.dtbo`
+files, so stage 25 merges them into a complete DTB and stage 26 installs that
+DTB plus a systemd-boot entry that references it. See
+[EFI boot stage](#efi-boot-stage-26-efi-boot).
+
+## EFI boot stage (26-efi-boot)
+
+Stage `26-efi-boot` turns the merged DTB into the default boot scheme on the
+ESP and keeps the stock scheme as the fallback.
+
+**ESP layout (stock image).** The ESP is the 512 MB FAT32 image
+`disk-sdcard.img1` (label `esp`, UUID `91F6-6DBE`); the rootfs is
+`disk-sdcard.img2` and the home partition is `disk-sdcard.img3`. The rootfs's
+`/boot/efi` is an empty mountpoint. The stock ESP contains:
+
+```
+/EFI/systemd/systemd-bootaa64.efi
+/EFI/BOOT/BOOTAA64.EFI
+/6e0f57921e594a3780eaab3ebe58180d/<kver>/linux
+/6e0f57921e594a3780eaab3ebe58180d/<kver>/initrd.img-<kver>
+/dtb/qcom/qrb2210-arduino-imola.dtb
+/dtb/qcom/qrb2210-arduino-imola-video_sound-usbc.dtbo
+/loader/loader.conf
+/loader/entries/6e0f57921e594a3780eaab3ebe58180d-7.0.0-g122c2c22d838.conf
+/loader/entries/6e0f57921e594a3780eaab3ebe58180d-7.2.11-arduino1+.conf
+```
+
+`6e0f57921e594a3780eaab3ebe58180d` is the image's fixed
+`/etc/kernel/entry-token`, not a per-device machine-id. The stock entries
+have no `devicetree` line (the kernel uses the hardware/firmware-provided
+DTB) and reference `linux /6e0f.../<kver>/linux` and
+`initrd /6e0f.../<kver>/initrd.img-<kver>`. The stock `loader.conf` selects
+`default 6e0f...-*` and has a commented `#timeout 3`.
+
+**Merged DTB chain and validation.** Stage 25 builds the merged DTB inside
+the arm64 chroot for `BOOT_KVER` only (extra `CPQ_KVERS` kernels are not
+merged):
+
+```
+qrb2210-arduino-imola.dtb                              (rootfs, image)
+  + qrb2210-arduino-imola-video_sound-usbc.dtbo        (rootfs, image)
+  + cardputerzeroq-overlay.dtbo                        (built by stage 25)
+  + jd9852a.dtbo                                       (built by stage 25)
+  = qrb2210-arduino-imola-cardputerzeroq.dtb
+```
+
+The base DTB and video/sound overlay come from
+`/usr/lib/linux-image-<kver>/qcom/` in the rootfs; `fdtoverlay` chains the
+four files. The stage fails unless the result passes:
+
+- `spi@4a80000` (SE0 SPI) `status` = `okay`,
+- `i2c@4a80000` (SE0 I2C) `status` = `disabled`,
+- `i2c@4a84000/encoder@58` (ANX7625 bridge) `status` = `disabled`,
+- `spi@4a80000/spidev@0` `compatible` = `m5stack,m5io-hub`,
+- strings `m5stack,m5io-hub` and `elida,jd9852` present.
+
+`run.sh` copies the merged file to
+`work/cardputerzeroq-efi/qrb2210-arduino-imola-cardputerzeroq.dtb` before
+removing the chroot build directory.
+
+**ESP changes.** Stage 26 mounts the ESP and rootfs read-write and:
+
+- verifies that the ESP's stock `qrb2210-arduino-imola.dtb` and
+  `qrb2210-arduino-imola-video_sound-usbc.dtbo` are byte-identical to the
+  rootfs copies stage 25 merged (fails otherwise, so the merged DTB cannot
+  be based on a different DTB than the ESP boots with);
+- installs the merged DTB at
+  `/dtb/qcom/qrb2210-arduino-imola-cardputerzeroq.dtb`;
+- derives `/loader/entries/cardputerzeroq.conf` from the stock boot-kernel
+  entry: it removes any active `devicetree` line, sets the title to
+  `Debian GNU/Linux 13 (trixie) - CardputerZeroQ`, keeps the stock
+  `linux`/`initrd`/`options` lines, and appends
+  `devicetree /dtb/qcom/qrb2210-arduino-imola-cardputerzeroq.dtb`;
+- rewrites `/loader/loader.conf` by dropping the active `default` and
+  `timeout` lines (other lines and comments stay) and appending
+  `default cardputerzeroq.conf` and `timeout 0`;
+- installs `/usr/local/bin/cardputerzeroq-boot-mode` in the rootfs and
+  appends `CPQ_EFI_DTB`, `CPQ_EFI_ENTRY`, `CPQ_BOOT_TIMEOUT` and
+  `CPQ_STOCK_ENTRY` to `/etc/buildinfo`.
+
+The entry name comes from `CPQ_EFI_ENTRY` (validated as a plain `.conf`
+filename, and rejected if it would overwrite the stock entry); the stock
+entry for the boot kernel is looked up through `/etc/kernel/entry-token` (or
+by scanning for a `version <kver>` match in `/loader/entries/`, skipping any
+entry with an active `devicetree` line). `CPQ_EFI_TIMEOUT` is validated as a
+non-negative number or `menu-force`/`menu-hidden`/`menu-disabled`. Stock
+entries, the stock DTB, the kernel/initrd files and `systemd-bootaa64.efi`
+are never modified.
+
+**Timeout and scheme selection.** `CPQ_EFI_TIMEOUT=0` means systemd-boot
+boots the default entry immediately; per systemd-boot behavior, holding a key
+during boot still forces the menu. On a running device,
+`cardputerzeroq-boot-mode` (root) edits the active `default` line in
+`/boot/efi/loader/loader.conf` and also runs `bootctl set-default` /
+`bootctl set-timeout` so an EFI variable (`LoaderEntryDefault` /
+`LoaderConfigTimeout`) stored by a previous menu selection cannot override
+the requested scheme; reboot to apply:
+
+- `normal` or `driver` — select `cardputerzeroq.conf` (merged DTB);
+- `stock` — select the stock entry for the running kernel (no `devicetree`
+  line, firmware/U-Boot-provided DTB);
+- `status` — print the current default/timeout, entries, kernel, model and
+  live SE0 SPI/I2C/spidev state.
+
+The script finds stock entries by kernel version, so it does not depend on
+`/etc/machine-id`. It sets both the default entry and the timeout (baked
+from `CPQ_EFI_TIMEOUT`). Stage 26 cannot clear EFI variables already present in a used
+device's NVRAM; run `cardputerzeroq-boot-mode driver` once after flashing if
+an old `LoaderEntryDefault` (or `LoaderConfigTimeout`) exists.
+
+**Kernel changes.** Only the boot kernel selected from `info.json` is merged,
+and the driver entry is derived from that kernel's stock entry. Bumping
+`UPSTREAM_VERSION` (or adding kernels only in `CPQ_KVERS`) may require
+re-checking the DTB/overlay paths and rebuilding the merged DTB and entry;
+stage 26 fails fast if the stock boot-kernel entry is missing.
 
 ## Why not modify the ext4 with libguestfs?
 
@@ -186,6 +329,10 @@ virt-customize -a work/upstream/*/disk-sdcard.img2 --copy-in ./file:/opt/
 - `25-cardputerzeroq` removes its `/tmp/cardputerzeroq-build` tree and purges
   its build-only apt packages unless `CPQ_KEEP_BUILD_DEPS=yes`; it also runs
   `apt-get clean`.
+- `26-efi-boot` runs before `30-clean` and modifies the ESP
+  (`disk-sdcard.img1`) plus `/usr/local/bin/cardputerzeroq-boot-mode` and
+  `/etc/buildinfo` in the rootfs. `30-clean` still cleans only the rootfs and
+  checks its UUID; the ESP boot files are left in place.
 - `e2fsck -f -y` runs before repacking; `zerofree` is optional.
 - The rootfs keeps at least 10% free space; otherwise the stage warns. Growing
   it requires matching changes to the QDL partition definitions.
@@ -212,21 +359,44 @@ and checks the CardputerZeroQ installation:
 - DTBOs (and that the Raspberry Pi-only `tca8418_m5stack.dtbo` is absent),
   udev rules, keymap, UAPI header, audio UCM/WirePlumber files, the GPIO
   service and its `multi-user.target.wants` symlink, executable
-  `cpq-audio-gpio.sh`, `m5io_hubdev.py` and `m5io_hub_ota.py`,
-- `PRODUCT`, `UPSTREAM_VERSION`, `CPQ_REPO`, `CPQ_COMMIT`, `CPQ_KVERS` and
-  `CPQ_PATCHES` in `/etc/buildinfo`,
+  `cpq-audio-gpio.sh`, `m5io_hubdev.py`, `m5io_hub_ota.py` and
+  `cardputerzeroq-boot-mode`,
+- `PRODUCT`, `UPSTREAM_VERSION`, `CPQ_REPO`, `CPQ_COMMIT`, `CPQ_KVERS`,
+  `CPQ_PATCHES`, `CPQ_EFI_DTB`, `CPQ_EFI_ENTRY`, `CPQ_BOOT_TIMEOUT` and
+  `CPQ_STOCK_ENTRY` in `/etc/buildinfo`,
 - unless `CPQ_KEEP_BUILD_DEPS=yes`, that no `gcc`/`linux-headers-*` packages
   remain in dpkg status; leftover apt caches/lists are informational warnings.
 
-It skips cleanly when `CPQ_ENABLE` is not `yes`. `tests/size-report.sh` adds a
-`## CardputerZeroQ` section listing the driver modules under `extra/` and
-`updates/`, DT overlays, key userspace files and `/etc/buildinfo` lines.
+Both `verify-driver.sh` and `verify-efi.sh` skip cleanly when `CPQ_ENABLE` is
+not `yes`. `tests/size-report.sh` adds a `## CardputerZeroQ` section listing
+the driver modules under `extra/` and `updates/`, DT overlays, key userspace
+files and `/etc/buildinfo` lines, plus an `## EFI boot` section with
+`loader.conf`, entries, `qrb2210-arduino-imola*` DTBs, merged-DTB `fdtget`
+properties, the boot-mode script and the `CPQ_EFI_*` buildinfo lines.
+
+`tests/verify-efi.sh` mounts the ESP read-only (needs root; accepts an
+optional image path, default `work/upstream/*/disk-sdcard.img1`) and checks:
+
+- ESP layout: `systemd-bootaa64.efi` and the stock DTB are present,
+- `loader.conf` has active `default <CPQ_EFI_ENTRY>` and
+  `timeout <CPQ_EFI_TIMEOUT>` lines (comments are ignored),
+- `/loader/entries/<CPQ_EFI_ENTRY>` exists, its title mentions
+  CardputerZeroQ, its active `devicetree` line points at
+  `/dtb/qcom/qrb2210-arduino-imola-cardputerzeroq.dtb`, and its `linux` and
+  `initrd` targets exist on the ESP,
+- the stock boot-kernel entry exists and has no active `devicetree` line,
+- the merged DTB passes `fdtget` checks (SE0 SPI `okay`, SE0 I2C and
+  `encoder@58` `disabled`, `spidev@0` compatible `m5stack,m5io-hub`) and
+  contains `elida,jd9852`,
+- optional `fsck.vfat -n` consistency check.
 
 Real acceptance still needs a board: flash with QDL or
 `arduino-flasher-cli`, then check serial console, network, App Lab and the
-`unoq-product-info` command. For the CardputerZeroQ hardware, also check the
-hub, keyboard, panel and audio; note that the DT overlay still has to be
-activated (merged DTB and boot entry) before those devices probe.
+`unoq-product-info` command. Default boot should load the merged DTB and
+probe the CardputerZeroQ hub, keyboard, panel and audio; also verify that the
+stock scheme is selectable (hold a key at boot or
+`cardputerzeroq-boot-mode stock`) and that
+`cardputerzeroq-boot-mode driver` restores the default.
 
 ## Future work
 
@@ -236,6 +406,9 @@ activated (merged DTB and boot entry) before those devices probe.
 - A `--diff` mode that reports packages/files that differ from upstream.
 - If kernel updates are needed, add a stage that regenerates the U-Boot
   `boot.img` and DTB together with the rootfs.
-- Activate the CardputerZeroQ overlays: merge a DTB with the vendor DTB and
-  the installed `.dtbo` files and add a boot entry that references it, while
-  still preserving the vendor factory DTB and boot chain.
+- MCU firmware (App/IAP/OTA) flashing and the spidev boot mode remain
+  separate upstream/manual steps.
+- Make the DTB/overlay names and stock-entry lookup in stage 25/26 generic so
+  bumping `UPSTREAM_VERSION` does not need manual path updates.
+- Consider automatic rollback to the stock entry if the driver DTB fails to
+  boot (the stock fallback is currently manual).

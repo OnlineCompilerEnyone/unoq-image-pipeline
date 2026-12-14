@@ -13,6 +13,7 @@ set -euo pipefail
 
 BUILD_DIR="$1"
 : "${KVERS:?KVERS is not set}"
+: "${BOOT_KVER:?BOOT_KVER is not set}"
 cd "$BUILD_DIR/modules"
 
 log() { printf '[chroot] %s\n' "$*"; }
@@ -113,7 +114,7 @@ done
 # DT overlays. The QRB2210 boot flow does not load .dtbo files by itself; they
 # are installed so a merged DTB can be produced on the device (fdtoverlay).
 log "DT overlays -> $OVERLAYDIR"
-make -C CardputerZeroQ ARCH=arm64 KERNELDIR="/usr/src/linux-headers-${kvers[0]}" \
+make -C CardputerZeroQ ARCH=arm64 KERNELDIR="/usr/src/linux-headers-$BOOT_KVER" \
     OVERLAYDIR="$OVERLAYDIR" ROOTFSPATH= install-dtbs
 # Built by `make -C jd9852a install`; its Makefile does not install it.
 install -D -m 0644 jd9852a/jd9852a.dtbo "$OVERLAYDIR/jd9852a.dtbo"
@@ -122,6 +123,41 @@ install -D -m 0644 jd9852a/jd9852a.dtbo "$OVERLAYDIR/jd9852a.dtbo"
 # so do not ship a .dtbo that cannot be merged into this board's DTB.
 rm -f "$OVERLAYDIR/tca8418_m5stack.dtbo"
 ls -l "$OVERLAYDIR"
+
+# --- Merged EFI DTB for the boot kernel --------------------------------------
+# QRB2210's systemd-boot flow does not dynamically load .dtbo files; merge the
+# stock DTB, the video/sound overlay and the CardputerZeroQ overlays into one
+# complete DTB that the driver boot entry can point at.
+log "Merging EFI DTB for $BOOT_KVER"
+for tool in fdtoverlay fdtget; do
+    command -v "$tool" >/dev/null 2>&1 ||
+        die "missing $tool (device-tree-compiler is required for the EFI DTB merge)"
+done
+BASE_DIR="/usr/lib/linux-image-$BOOT_KVER/qcom"
+BASE_DTB="$BASE_DIR/qrb2210-arduino-imola.dtb"
+VIDEO_DTBO="$BASE_DIR/qrb2210-arduino-imola-video_sound-usbc.dtbo"
+EFI_OUT="$BUILD_DIR/efi"
+MERGED_DTB="$EFI_OUT/qrb2210-arduino-imola-cardputerzeroq.dtb"
+[ -f "$BASE_DTB" ] || die "base DTB not found: $BASE_DTB"
+[ -f "$VIDEO_DTBO" ] || die "video/sound overlay not found: $VIDEO_DTBO"
+install -d "$EFI_OUT"
+fdtoverlay -i "$BASE_DTB" -o "$EFI_OUT/merged-video.dtb" "$VIDEO_DTBO"
+fdtoverlay -i "$EFI_OUT/merged-video.dtb" -o "$EFI_OUT/merged-cardputerzeroq.dtb" \
+    "$OVERLAYDIR/cardputerzeroq-overlay.dtbo"
+fdtoverlay -i "$EFI_OUT/merged-cardputerzeroq.dtb" -o "$MERGED_DTB" \
+    "$OVERLAYDIR/jd9852a.dtbo"
+
+[ "$(fdtget "$MERGED_DTB" /soc@0/geniqup@4ac0000/spi@4a80000 status)" = "okay" ] ||
+    die "merged DTB: SE0 SPI is not enabled"
+[ "$(fdtget "$MERGED_DTB" /soc@0/geniqup@4ac0000/i2c@4a80000 status)" = "disabled" ] ||
+    die "merged DTB: SE0 I2C is still enabled"
+[ "$(fdtget "$MERGED_DTB" /soc@0/geniqup@4ac0000/i2c@4a84000/encoder@58 status)" = "disabled" ] ||
+    die "merged DTB: ANX7625 bridge is still enabled"
+[ "$(fdtget "$MERGED_DTB" /soc@0/geniqup@4ac0000/spi@4a80000/spidev@0 compatible)" = "m5stack,m5io-hub" ] ||
+    die "merged DTB: SE0 spidev@0 is not bound to m5stack,m5io-hub"
+grep -a -q 'elida,jd9852' "$MERGED_DTB" || die "merged DTB misses the JD9852 panel"
+grep -a -q 'm5stack,m5io-hub' "$MERGED_DTB" || die "merged DTB misses the M5IO-HUB node"
+log "Merged DTB: $MERGED_DTB ($(stat -c%s "$MERGED_DTB") bytes)"
 
 log "udev rules, uapi header"
 make -C CardputerZeroQ ROOTFSPATH= install-rules install-uapi
