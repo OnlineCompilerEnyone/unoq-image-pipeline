@@ -62,6 +62,9 @@ jobs:
       - name: Verify image
         run: ./tests/verify-image.sh
 
+      - name: Image size report
+        run: sudo ./tests/size-report.sh
+
       - name: Show result
         run: |
           df -h /
@@ -87,5 +90,13 @@ jobs:
             dist/*.sha256
           # The tarball is already zstd-compressed; do not recompress it.
           compression-level: 0
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload size report
+        uses: actions/upload-artifact@v4
+        with:
+          name: size-report
+          path: dist/size-report.txt
           retention-days: 30
           if-no-files-found: error
