@@ -34,6 +34,7 @@ Stages:
   00-fetch       Download and verify the upstream tar
   10-extract     Unpack it and locate the rootfs ext4 image
   20-customize   Mount, chroot, install packages, apply the overlay
+  25-cardputerzeroq  Build and install the CardputerZeroQ drivers
   30-clean       Remove machine-specific state, fsck the image
   40-repack      Rebuild the tar.zst in the upstream layout
   50-publish     Emit info.json and checksums

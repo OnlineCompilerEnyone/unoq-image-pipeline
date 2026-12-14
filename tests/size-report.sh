@@ -72,6 +72,47 @@ report="$DIST_DIR/size-report.txt"
     fi
 
     echo
+    echo "## CardputerZeroQ"
+    echo "-- /etc/buildinfo"
+    if [ -f "$MNT/etc/buildinfo" ]; then
+        grep -E '^(PRODUCT|UPSTREAM_VERSION|CPQ_REPO|CPQ_COMMIT|CPQ_KVERS)=' \
+            "$MNT/etc/buildinfo" 2>/dev/null | sort || true
+    else
+        echo "missing /etc/buildinfo"
+    fi
+
+    echo "-- modules (extra/ and updates/)"
+    find "$MNT/lib/modules" -type f -name '*.ko' \
+        \( -path '*/extra/*' -o -path '*/updates/*' \) \
+        -printf '%P\n' 2>/dev/null | sort || true
+
+    echo "-- DT overlays"
+    find "$MNT/boot/firmware/overlays" -maxdepth 1 -type f -name '*.dtbo' \
+        -printf '%f\n' 2>/dev/null | sort || true
+
+    echo "-- userspace files"
+    for rel in \
+        etc/systemd/system/cpq-audio-gpio.service \
+        etc/systemd/system/multi-user.target.wants/cpq-audio-gpio.service \
+        etc/udev/rules.d/99-cardputer-zero-keyboard.rules \
+        etc/udev/rules.d/99-cardputerzeroq-keyboard.rules \
+        etc/wireplumber/wireplumber.conf.d/50-cpq-s16.conf \
+        usr/include/linux/m5io-hub-uapi.h \
+        usr/local/bin/cpq-audio-gpio.sh \
+        usr/local/bin/m5io_hubdev.py \
+        usr/local/bin/m5io_hub_ota.py \
+        usr/share/alsa/ucm2/Qualcomm/qcm2290/Arduino-Imola-HiFi.conf \
+        usr/share/alsa/ucm2/conf.d/qcm2290/Arduino-Imola-1.0.conf \
+        usr/share/keymaps/tca8418_keypad_m5stack_keymap.map; do
+        if [ -e "$MNT/$rel" ]; then
+            size="$(stat -Lc '%s' "$MNT/$rel" 2>/dev/null || echo '?')"
+            printf 'present %8s  %s\n' "$size" "$rel"
+        else
+            printf 'missing %8s  %s\n' '-' "$rel"
+        fi
+    done | sort -k3 || true
+
+    echo
     echo "## file count"
     find "$MNT" -xdev | wc -l
 } >"$report"
