@@ -8,3 +8,7 @@
 # htop
 # jq
 # curl
+
+# Required by the APPLaunch launcher package (stage 27-launcher; the unit's
+# ExecStartPre creates the standard XDG folders).
+xdg-user-dirs

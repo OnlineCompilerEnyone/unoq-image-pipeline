@@ -36,6 +36,7 @@ Stages:
   20-customize   Mount, chroot, install packages, apply the overlay
   25-cardputerzeroq  Build and install the CardputerZeroQ drivers
   26-efi-boot    Configure systemd-boot: CardputerZeroQ DTB default, stock fallback
+  27-launcher    Build/fetch and install the APPLaunch launcher, kiosk boot
   30-clean       Remove machine-specific state, fsck the image
   40-repack      Rebuild the tar.zst in the upstream layout
   50-publish     Emit info.json and checksums

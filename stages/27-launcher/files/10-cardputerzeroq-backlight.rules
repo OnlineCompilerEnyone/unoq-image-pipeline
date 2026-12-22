@@ -1,0 +1,9 @@
+# Grant the launcher user's group write access to the panel backlight.
+#
+# The m5io-hub backlight registers as
+# /sys/class/backlight/4a80000.spi:spidev@0:backlight with root:root 0644.
+# APPLaunch runs as the UID 1000 user (in the "video" group) and writes
+# brightness from its Settings page and screen-off paths. This mirrors the
+# Arduino image's 10-leds.rules pattern for the leds class.
+ACTION=="add", SUBSYSTEM=="backlight", RUN+="/bin/chgrp video $sys$devpath/brightness", RUN+="/bin/chmod g+w $sys$devpath/brightness"
+ACTION=="change", SUBSYSTEM=="backlight", RUN+="/bin/chgrp video $sys$devpath/brightness", RUN+="/bin/chmod g+w $sys$devpath/brightness"

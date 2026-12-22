@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # 25-cardputerzeroq: build and install the CardputerZeroQ drivers from
-# m5stack-linux-dtoverlays (branch cpQ, pinned by CPQ_REF) into the rootfs.
+# m5stack-linux-dtoverlays (branch main, pinned by CPQ_REF) into the rootfs.
 #
 # The modules are built inside the arm64 chroot against the image's own
 # kernel headers (linux-headers-<kver> from the Arduino apt repo), with the
@@ -11,15 +11,18 @@
 #
 # Installed into the rootfs:
 # Modules are built for the boot kernel (and CPQ_KVERS, if set):
-#   - m5io-hub-*.ko (7)            /lib/modules/<kver>/extra/m5io/
-#   - tca8418_keypad_m5stack.ko    /lib/modules/<kver>/extra/m5io/
-#   - panel-elida-jd9852a.ko       /lib/modules/<kver>/extra/
+#   - m5io-hub-*.ko (7), tca8418_keypad_m5stack.ko,
+#     panel-elida-jd9852a.ko, m5_bq27xxx_battery*.ko,
+#     bmi270_core.ko, bmi270_i2c.ko, bmc150_magn.ko,
+#     bmc150_magn_bmi270.ko, bmm350.ko, bmm350_i2c.ko, m5pmic.ko
+#                                  /lib/modules/<kver>/extra/m5io/
 #   - snd-soc-pm4125/wcd-mbhc.ko   /lib/modules/<kver>/updates/cardputerzeroq-audio/
+#   - bmi270-init-data.fw          /lib/firmware/
 #   - DT overlays (.dtbo)          /boot/firmware/overlays/ (merge inputs)
 #   - udev rules, keymap, uapi header, audio UCM/WirePlumber/GPIO service,
 #     userspace tools              /usr/local/bin/
 #
-# The boot kernel's stock DTB + video/sound overlay + CardputerZeroQ overlays
+# The boot kernel's stock DTB + video/sound overlay + CardputerQ overlays
 # are merged into one complete DTB (QRB2210's systemd-boot flow does not load
 # .dtbo files) and copied to work/cardputerzeroq-efi/ for stage 26-efi-boot.
 #
@@ -62,7 +65,14 @@ EFI_WORK="$WORK_DIR/cardputerzeroq-efi"
 
 # --- Fetch the pinned driver source on the build host -----------------------
 SRC="$WORK_DIR/cardputerzeroq-src"
-SPARSE_DIRS=(modules/CardputerZeroQ modules/tca8418-1.0 modules/jd9852a)
+SPARSE_DIRS=(
+    modules/CardputerQ
+    modules/tca8418-1.0
+    modules/jd9852a
+    modules/bq27220-1.0
+    modules/imu-1.0
+    modules/m5pmic
+)
 log "Fetching $CPQ_REPO_URL at $CPQ_REF"
 rm -rf "$SRC"
 git init -q "$SRC"

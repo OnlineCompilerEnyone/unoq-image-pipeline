@@ -12,10 +12,12 @@
 #   - loader/entries/<CPQ_EFI_ENTRY> exists, its title mentions
 #     CardputerZeroQ, it has an active devicetree line pointing at the merged
 #     DTB, and its linux/initrd targets exist on the ESP
-#   - the stock boot-kernel entry (7.2.11-arduino1+ from config/upstream.env)
-#     exists and has no active devicetree line; the stock DTB still exists
+#   - the stock boot-kernel entry for the pinned boot kernel (from
+#     work/upstream.env or cache/info.json) exists and has no active devicetree
+#     line; the stock DTB still exists
 #   - the merged DTB enables SE0 SPI (spidev@0 = m5stack,m5io-hub), disables
-#     SE0 I2C and the ANX7625 encoder, and contains elida,jd9852
+#     SE0 I2C and the ANX7625 encoder, contains elida,jd9852, and binds the
+#     battery node to m5stack,bq27220-m5 for the out-of-tree BQ27xxx driver
 #   - optional fsck.vfat -n consistency check
 #
 set -euo pipefail
@@ -362,6 +364,12 @@ else
         ok "merged DTB strings include elida,jd9852"
     else
         fail "merged DTB does not contain the 'elida,jd9852' compat string"
+    fi
+
+    if grep -a -q 'm5stack,bq27220-m5' "$merged"; then
+        ok "merged DTB strings include m5stack,bq27220-m5"
+    else
+        fail "merged DTB does not contain the 'm5stack,bq27220-m5' compat string"
     fi
 fi
 

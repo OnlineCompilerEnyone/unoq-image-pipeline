@@ -2,9 +2,9 @@
 #
 # Verify a repacked artifact without extracting it fully:
 #   - checksum matches the .sha256 sidecar
-#   - the tar still contains the rootfs partition image
+#   - the tar still contains the rootfs and home partition images
 #   - info.json (if present) points at this file with the same sha256
-#   - the ext4 image is clean (when work/upstream is available)
+#   - the rootfs/home ext4 images are clean (when work/upstream is available)
 #
 set -euo pipefail
 
@@ -42,6 +42,13 @@ grep -q "/${ROOTFS_PARTITION}$" "$listing" ||
         echo "rootfs partition not found in archive" >&2
         exit 1
     }
+if [ -n "${HOME_PARTITION:-}" ]; then
+    grep -q "/${HOME_PARTITION}$" "$listing" ||
+        {
+            echo "home partition not found in archive: $HOME_PARTITION" >&2
+            exit 1
+        }
+fi
 echo "ok"
 
 if [ -f "$(dirname "$ARTIFACT")/info.json" ]; then
@@ -69,6 +76,14 @@ if [ -d "$IMAGE" ]; then
         dumpe2fs -h "$img" 2>/dev/null |
             grep -E '^Filesystem UUID:|^Free blocks:|^Block count:'
         echo "ok"
+    fi
+    if [ -n "${HOME_PARTITION:-}" ]; then
+        home_img="$(find "$IMAGE" -type f -name "$HOME_PARTITION" -print -quit)"
+        if [ -n "$home_img" ]; then
+            echo "==> home ext4"
+            e2fsck -fn "$home_img" >/dev/null
+            echo "ok"
+        fi
     fi
 fi
 

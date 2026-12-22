@@ -4,7 +4,8 @@ name: Full build (hosted runner)
 # It needs ~30 GiB free after cleanup, loop mounts, and arm64 binfmt.
 # Stage 25-cardputerzeroq builds and installs the CardputerZeroQ driver
 # stack and merges its EFI DTB; stage 26-efi-boot configures the ESP boot
-# entry. verify-driver.sh and verify-efi.sh check the result.
+# entry; stage 27-launcher cross-builds and installs APPLaunch. verify-driver.sh,
+# verify-launcher.sh and verify-efi.sh check the result.
 on:
   workflow_dispatch:
   push:
@@ -17,7 +18,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
     env:
       # Faster repack for CI. Image content is unaffected; release builds
       # should use the config default (19).
@@ -47,19 +48,33 @@ jobs:
           # a virtual package, qemu-user-binfmt is the installable one.
           # device-tree-compiler provides fdtget/fdtoverlay and dosfstools
           # provides fsck.vfat, both needed by verify-efi.sh.
+          # The launcher cross-build needs the aarch64 toolchain, FreeType/
+          # libpng headers and unzip; scons and its Python modules are
+          # installed into a venv in the next step.
           sudo apt-get install -y qemu-user-binfmt zstd e2fsprogs \
-            device-tree-compiler dosfstools
+            device-tree-compiler dosfstools \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu dpkg-dev \
+            libfreetype-dev libpng-dev unzip curl pkg-config python3-venv
           sudo mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true
           sudo systemctl restart systemd-binfmt 2>/dev/null || true
           ls -l /proc/sys/fs/binfmt_misc/
           test -e /proc/sys/fs/binfmt_misc/qemu-aarch64
 
+      - name: Install launcher build dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/launcher-venv"
+          "$RUNNER_TEMP/launcher-venv/bin/pip" install --disable-pip-version-check \
+            scons parse requests tqdm
+          "$RUNNER_TEMP/launcher-venv/bin/scons" --version
+          echo "LAUNCHER_SCONS=$RUNNER_TEMP/launcher-venv/bin/scons" >> "$GITHUB_ENV"
+
       - name: Cache upstream archive
         uses: actions/cache@v4
         with:
           path: cache
-          # config/build.conf pins both version and sha256; changing either
-          # produces a new cache key.
+          # config/build.conf pins the upstream version/sha256 and the launcher
+          # ref; changing any of them produces a new cache key. cache/ also
+          # holds the launcher SDK/third-party source cache.
           key: unoq-upstream-${{ hashFiles('config/build.conf') }}
 
       - name: Build image
@@ -73,6 +88,12 @@ jobs:
       # removal of build-only packages installed by stage 25-cardputerzeroq.
       - name: Verify CardputerZeroQ drivers
         run: sudo ./tests/verify-driver.sh
+
+      # Loop-mounts the rootfs and home partition read-only and checks the
+      # applaunch package, APPLaunch user unit/enable link on the home
+      # partition, kiosk startup state and /etc/buildinfo LAUNCHER_* keys.
+      - name: Verify APPLaunch launcher
+        run: sudo ./tests/verify-launcher.sh
 
       # Loop-mounts the ESP (disk-sdcard.img1) read-only and checks
       # loader.conf, the CardputerZeroQ boot entry and merged DTB, and the

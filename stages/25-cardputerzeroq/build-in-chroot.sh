@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 #
 # Runs as root inside the arm64 image chroot (called by 25-cardputerzeroq).
-# Builds the CardputerZeroQ drivers against linux-headers-<kver> for every
-# kernel in $KVERS and installs them into the image. Build-only packages are
-# purged again afterwards unless CPQ_KEEP_BUILD_DEPS=yes.
+# Builds and installs the CardputerQ drivers against linux-headers-<kver> for
+# every kernel in $KVERS, using the upstream m5stack-linux-dtoverlays Makefile
+# install targets, then installs the kernel-independent files and builds the
+# merged EFI DTB. Build-only packages are purged again afterwards unless
+# CPQ_KEEP_BUILD_DEPS=yes.
 #
 # Usage: build-in-chroot.sh BUILD_DIR
-# Env:   KVERS (space-separated kernel releases), CPQ_KEEP_BUILD_DEPS,
+# Env:   KVERS (space-separated kernel releases), BOOT_KVER, CPQ_KEEP_BUILD_DEPS,
 #        CPQ_BUILD_PACKAGES (extra apt packages for the build)
 #
 set -euo pipefail
@@ -21,7 +23,6 @@ warn() { printf '[chroot] WARN: %s\n' "$*" >&2; }
 die() { printf '[chroot] ERROR: %s\n' "$*" >&2; exit 1; }
 
 OVERLAYDIR="/boot/firmware/overlays"
-NPROC="$(nproc)"
 read -r -a kvers <<<"$KVERS"
 
 # --- Build dependencies -------------------------------------------------------
@@ -49,8 +50,12 @@ fi
 log "Compiler: $(gcc --version | head -1)"
 
 # --- Kernel modules, per kernel -----------------------------------------------
-clean_objects() {
-    find "$@" \( -name '*.o' -o -name '*.ko' -o -name '*.mod' -o -name '*.mod.c' \
+# Upstream installs every sibling module into the same EXTRADIR (extra/m5io by
+# default). Delete kernel build products between kernels so nothing built
+# against the previous kernel's headers is reused for the next one.
+clean_module_objects() {
+    find CardputerQ tca8418-1.0 jd9852a bq27220-1.0 imu-1.0 m5pmic \
+        \( -name '*.o' -o -name '*.ko' -o -name '*.mod' -o -name '*.mod.c' \
         -o -name '.*.cmd' -o -name 'modules.order' -o -name 'Module.symvers' \) -delete
 }
 
@@ -66,33 +71,31 @@ build_for_kernel() {
 
     # Pass everything explicitly: inside the chroot `uname -r` is the build
     # host's kernel, which the upstream Makefiles use as their default.
+    # ROOTFSPATH=/ keeps the upstream install-audio recipe away from
+    # systemctl (the chroot has no running systemd); paths resolve to the
+    # chroot's own / and the enable symlink is created below.
     local mk=(
         ARCH=arm64 CROSS_COMPILE=
         KERNELDIR="$kdir" KVER="$kver"
-        ROOTFSPATH= OVERLAYDIR="$OVERLAYDIR"
+        ROOTFSPATH=/ EXTRADIR="$extradir/m5io" OVERLAYDIR="$OVERLAYDIR"
     )
 
-    # Start from clean trees so a previous kernel's objects are not reused.
-    clean_objects CardputerZeroQ tca8418-1.0 jd9852a
+    clean_module_objects
 
-    # install-tca8418 also installs the keymap, its udev rule and a
-    # tca8418_m5stack.dtbo (a Raspberry Pi overlay, removed below).
-    log "M5IO-HUB modules + TCA8418 keyboard"
-    make -C CardputerZeroQ "-j$NPROC" "${mk[@]}" module
-    make -C CardputerZeroQ "${mk[@]}" EXTRADIR="$extradir/m5io" \
-        TCA8418_DIR="$BUILD_DIR/modules/tca8418-1.0" \
-        install-module install-tca8418
+    # Earlier cpQ-layout builds installed the panel driver in extra/; drop the
+    # old copy so a rerun on an already-customized rootfs cannot leave two
+    # modules with the same name in depmod's search path.
+    rm -f "$extradir/panel-elida-jd9852a.ko"
 
-    log "JD9852A DSI panel"
-    make -C jd9852a "-j$NPROC" "${mk[@]}" EXTRADIR="$extradir" install
-
-    log "PM4125 / WCD MBHC audio overrides"
-    make -C CardputerZeroQ/audio/kernel "-j$NPROC" "${mk[@]}" \
-        UPDATESDIR="/lib/modules/$kver/updates/cardputerzeroq-audio" install
+    # Upstream's install-drivers target builds and installs the M5IO-HUB
+    # modules, TCA8418 keypad, JD9852A panel, BQ27220 gauge, BMI270/BMM350 IMU
+    # (plus firmware), M5PMIC and the audio codec overrides + audio userspace.
+    log "Building and installing CardputerQ drivers"
+    make -C CardputerQ "${mk[@]}" install-drivers
 
     depmod -a "$kver"
     log "Installed modules for $kver:"
-    find "/lib/modules/$kver/extra" "/lib/modules/$kver/updates/cardputerzeroq-audio" \
+    find "$extradir" "/lib/modules/$kver/updates/cardputerzeroq-audio" \
         -name '*.ko' -printf '  %P\n' | sort
     # Every built module must carry this kernel's vermagic, or modprobe will
     # reject it with "Invalid module format".
@@ -103,7 +106,7 @@ build_for_kernel() {
             "$kver "*) ;;
             *) die "vermagic mismatch in $ko: $vm" ;;
         esac
-    done < <(find "/lib/modules/$kver/extra" "/lib/modules/$kver/updates/cardputerzeroq-audio" -name '*.ko')
+    done < <(find "$extradir" "/lib/modules/$kver/updates/cardputerzeroq-audio" -name '*.ko')
 }
 
 for kver in "${kvers[@]}"; do
@@ -111,22 +114,44 @@ for kver in "${kvers[@]}"; do
 done
 
 # --- Kernel-independent files -------------------------------------------------
-# DT overlays. The QRB2210 boot flow does not load .dtbo files by itself; they
-# are installed so a merged DTB can be produced on the device (fdtoverlay).
-log "DT overlays -> $OVERLAYDIR"
-make -C CardputerZeroQ ARCH=arm64 KERNELDIR="/usr/src/linux-headers-$BOOT_KVER" \
-    OVERLAYDIR="$OVERLAYDIR" ROOTFSPATH= install-dtbs
+# The upstream install target splits these out from install-drivers; run them
+# once against the boot kernel's headers so the installed overlays/rules/uapi
+# do not depend on which CPQ_KVERS entry happened to be built last.
+BOOT_KDIR="/usr/src/linux-headers-$BOOT_KVER"
+mk_boot=(
+    ARCH=arm64 CROSS_COMPILE=
+    KERNELDIR="$BOOT_KDIR" KVER="$BOOT_KVER"
+    ROOTFSPATH=/ EXTRADIR="/lib/modules/$BOOT_KVER/extra/m5io"
+    OVERLAYDIR="$OVERLAYDIR"
+)
+log "Installing DT overlays, udev rules and UAPI header"
+rm -f CardputerQ/cardputerq-overlay.dtbo CardputerQ/cardputerq-overlay.dts.tmp
+make -C CardputerQ "${mk_boot[@]}" install-dtbs install-rules install-uapi
 # Built by `make -C jd9852a install`; its Makefile does not install it.
 install -D -m 0644 jd9852a/jd9852a.dtbo "$OVERLAYDIR/jd9852a.dtbo"
 # install-tca8418 copied a Raspberry Pi overlay (brcm,bcm2837, targets
-# &gpio/&m5ioe1); the QRB2210 keypad node lives in cardputerzeroq-overlay.dts,
+# &gpio/&m5ioe1); the QRB2210 keypad node lives in cardputerq-overlay.dts,
 # so do not ship a .dtbo that cannot be merged into this board's DTB.
 rm -f "$OVERLAYDIR/tca8418_m5stack.dtbo"
+# Remove files installed by the old cpQ layout so reruns stay clean.
+rm -f "$OVERLAYDIR/cardputerzeroq-overlay.dtbo" \
+    /etc/udev/rules.d/99-cardputerzeroq-keyboard.rules \
+    /etc/udev/rules.d/99-cardputer-zero-keyboard.rules
 ls -l "$OVERLAYDIR"
+
+[ -f /lib/firmware/bmi270-init-data.fw ] ||
+    die "missing IMU firmware: /lib/firmware/bmi270-init-data.fw"
+
+# Upstream's install-audio enables the service with systemctl when
+# ROOTFSPATH is empty. Do the offline equivalent for the image rootfs.
+log "Enabling cpq-audio-gpio.service offline"
+mkdir -p /etc/systemd/system/multi-user.target.wants
+ln -sf ../cpq-audio-gpio.service \
+    /etc/systemd/system/multi-user.target.wants/cpq-audio-gpio.service
 
 # --- Merged EFI DTB for the boot kernel --------------------------------------
 # QRB2210's systemd-boot flow does not dynamically load .dtbo files; merge the
-# stock DTB, the video/sound overlay and the CardputerZeroQ overlays into one
+# stock DTB, the video/sound overlay and the CardputerQ overlays into one
 # complete DTB that the driver boot entry can point at.
 log "Merging EFI DTB for $BOOT_KVER"
 for tool in fdtoverlay fdtget; do
@@ -142,9 +167,9 @@ MERGED_DTB="$EFI_OUT/qrb2210-arduino-imola-cardputerzeroq.dtb"
 [ -f "$VIDEO_DTBO" ] || die "video/sound overlay not found: $VIDEO_DTBO"
 install -d "$EFI_OUT"
 fdtoverlay -i "$BASE_DTB" -o "$EFI_OUT/merged-video.dtb" "$VIDEO_DTBO"
-fdtoverlay -i "$EFI_OUT/merged-video.dtb" -o "$EFI_OUT/merged-cardputerzeroq.dtb" \
-    "$OVERLAYDIR/cardputerzeroq-overlay.dtbo"
-fdtoverlay -i "$EFI_OUT/merged-cardputerzeroq.dtb" -o "$MERGED_DTB" \
+fdtoverlay -i "$EFI_OUT/merged-video.dtb" -o "$EFI_OUT/merged-cardputerq.dtb" \
+    "$OVERLAYDIR/cardputerq-overlay.dtbo"
+fdtoverlay -i "$EFI_OUT/merged-cardputerq.dtb" -o "$MERGED_DTB" \
     "$OVERLAYDIR/jd9852a.dtbo"
 
 [ "$(fdtget "$MERGED_DTB" /soc@0/geniqup@4ac0000/spi@4a80000 status)" = "okay" ] ||
@@ -157,29 +182,11 @@ fdtoverlay -i "$EFI_OUT/merged-cardputerzeroq.dtb" -o "$MERGED_DTB" \
     die "merged DTB: SE0 spidev@0 is not bound to m5stack,m5io-hub"
 grep -a -q 'elida,jd9852' "$MERGED_DTB" || die "merged DTB misses the JD9852 panel"
 grep -a -q 'm5stack,m5io-hub' "$MERGED_DTB" || die "merged DTB misses the M5IO-HUB node"
+grep -a -q 'm5stack,bq27220-m5' "$MERGED_DTB" || die "merged DTB misses the M5Stack BQ27220 node"
 log "Merged DTB: $MERGED_DTB ($(stat -c%s "$MERGED_DTB") bytes)"
 
-log "udev rules, uapi header"
-make -C CardputerZeroQ ROOTFSPATH= install-rules install-uapi
-
-log "Audio UCM, WirePlumber rule, GPIO enable service"
-AUDIO=CardputerZeroQ/audio
-install -D -m 0644 "$AUDIO/ucm/Arduino-Imola-1.0.conf" \
-    /usr/share/alsa/ucm2/conf.d/qcm2290/Arduino-Imola-1.0.conf
-install -D -m 0644 "$AUDIO/ucm/Arduino-Imola-HiFi.conf" \
-    /usr/share/alsa/ucm2/Qualcomm/qcm2290/Arduino-Imola-HiFi.conf
-install -D -m 0644 "$AUDIO/system/50-cpq-s16.conf" \
-    /etc/wireplumber/wireplumber.conf.d/50-cpq-s16.conf
-install -D -m 0755 "$AUDIO/system/cpq-audio-gpio.sh" /usr/local/bin/cpq-audio-gpio.sh
-install -D -m 0644 "$AUDIO/system/cpq-audio-gpio.service" \
-    /etc/systemd/system/cpq-audio-gpio.service
-# Offline equivalent of `systemctl enable` (WantedBy=multi-user.target).
-mkdir -p /etc/systemd/system/multi-user.target.wants
-ln -sf ../cpq-audio-gpio.service \
-    /etc/systemd/system/multi-user.target.wants/cpq-audio-gpio.service
-
 log "Userspace tools -> /usr/local/bin"
-for tool in CardputerZeroQ/tools/*.py; do
+for tool in CardputerQ/tools/*.py; do
     install -D -m 0755 "$tool" "/usr/local/bin/$(basename "$tool")"
 done
 

@@ -11,16 +11,23 @@
 # UPSTREAM_VERSION) and for any other kernel under /lib/modules that carries
 # the driver stack, checks:
 #   - /lib/modules/<kver>/extra/m5io/: m5io-hub-{core,gpio,i2c,spi,backlight,
-#     uart,ir}.ko and tca8418_keypad_m5stack.ko
-#   - /lib/modules/<kver>/extra/panel-elida-jd9852a.ko
+#     uart,ir}.ko, tca8418_keypad_m5stack.ko, panel-elida-jd9852a.ko,
+#     m5_bq27xxx_battery{,_i2c}.ko, bmi270_core.ko, bmi270_i2c.ko,
+#     bmc150_magn.ko, bmc150_magn_bmi270.ko, bmm350.ko, bmm350_i2c.ko and
+#     m5pmic.ko
 #   - /lib/modules/<kver>/updates/cardputerzeroq-audio/: snd-soc-pm4125.ko,
 #     snd-soc-wcd-mbhc.ko
 #   - every installed driver .ko has "<kver> " vermagic
 #   - /lib/modules/<kver>/modules.dep references the modules
-#   - DT overlays (and absence of the Raspberry Pi-only tca8418_m5stack.dtbo),
-#     udev rules, keymap, uapi header, audio UCM/WirePlumber/GPIO service,
-#     userspace tools (including cardputerzeroq-boot-mode) and /etc/buildinfo
-#     provenance (driver and EFI boot keys)
+#   - /lib/firmware/bmi270-init-data.fw
+#   - DT overlays cardputerq-overlay.dtbo and jd9852a.dtbo, and absence of the
+#     Raspberry Pi-only tca8418_m5stack.dtbo, the retired
+#     cardputerzeroq-overlay.dtbo and the old extra/panel-elida-jd9852a.ko
+#     location
+#   - udev rules (and absence of the retired rule names), keymap, uapi header,
+#     audio UCM/WirePlumber/GPIO service, userspace tools (m5hub_main_probe.py,
+#     m5io_hubdev.py, m5io_hub_ota.py, cardputerzeroq-boot-mode) and
+#     /etc/buildinfo provenance (driver and EFI boot keys)
 #   - unless CPQ_KEEP_BUILD_DEPS=yes: no gcc/linux-headers-* packages remain
 #     (parsed from /var/lib/dpkg/status)
 #
@@ -34,7 +41,10 @@ WORK_DIR="${WORK_DIR:-work}"
 CACHE_DIR="${CACHE_DIR:-cache}"
 ROOTFS_PARTITION="${ROOTFS_PARTITION:-disk-sdcard.img2}"
 
-M5IO_MODULES=(
+# Non-audio modules. Upstream's install-drivers target uses one EXTRADIR for
+# every module, which stage 25 sets to /lib/modules/<kver>/extra/m5io (so the
+# panel, battery, IMU and PMIC drivers live there too).
+EXTRA_M5IO_MODULES=(
     m5io-hub-core.ko
     m5io-hub-gpio.ko
     m5io-hub-i2c.ko
@@ -43,6 +53,19 @@ M5IO_MODULES=(
     m5io-hub-uart.ko
     m5io-hub-ir.ko
     tca8418_keypad_m5stack.ko
+    panel-elida-jd9852a.ko
+    m5_bq27xxx_battery.ko
+    m5_bq27xxx_battery_i2c.ko
+    # imu-1.0/Makefile only forces these six CONFIG_* symbols; the SPI and
+    # BMC150_MAGN_I2C variants are not built by the image kernel, so do not
+    # require them (the vermagic loop still checks any .ko that is present).
+    bmi270_core.ko
+    bmi270_i2c.ko
+    bmc150_magn.ko
+    bmc150_magn_bmi270.ko
+    bmm350.ko
+    bmm350_i2c.ko
+    m5pmic.ko
 )
 AUDIO_MODULES=(
     snd-soc-pm4125.ko
@@ -59,6 +82,15 @@ DEP_MODULES=(
     m5io-hub-ir
     tca8418_keypad_m5stack
     panel-elida-jd9852a
+    m5_bq27xxx_battery
+    m5_bq27xxx_battery_i2c
+    bmi270_core
+    bmi270_i2c
+    bmc150_magn
+    bmc150_magn_bmi270
+    bmm350
+    bmm350_i2c
+    m5pmic
     snd-soc-pm4125
     snd-soc-wcd-mbhc
 )
@@ -104,6 +136,15 @@ check_executable() {
         fail "not executable: /$rel"
     else
         fail "missing: /$rel"
+    fi
+}
+
+check_absent() {
+    local rel="$1" reason="${2:-}"
+    if [ -e "$MNT/$rel" ] || [ -L "$MNT/$rel" ]; then
+        fail "unexpected file: /$rel${reason:+ ($reason)}"
+    else
+        ok "absent: /$rel"
     fi
 }
 
@@ -286,13 +327,14 @@ verify_kernel() {
     fi
 
     echo "-- modules"
-    for mod in "${M5IO_MODULES[@]}"; do
+    for mod in "${EXTRA_M5IO_MODULES[@]}"; do
         check_file "lib/modules/$kver/extra/m5io/$mod"
     done
-    check_file "lib/modules/$kver/extra/panel-elida-jd9852a.ko"
     for mod in "${AUDIO_MODULES[@]}"; do
         check_file "lib/modules/$kver/updates/cardputerzeroq-audio/$mod"
     done
+    check_absent "lib/modules/$kver/extra/panel-elida-jd9852a.ko" \
+        "retired cpQ location; the panel driver now lives in extra/m5io"
 
     echo "-- vermagic"
     if [ -d "$kdir/extra" ]; then
@@ -316,7 +358,8 @@ verify_kernel() {
     echo "-- modules.dep"
     if [ -f "$kdir/modules.dep" ]; then
         for mod in "${DEP_MODULES[@]}"; do
-            if grep -Eq -- "$mod|${mod//-/_}" "$kdir/modules.dep"; then
+            if grep -Eq -- "(^|[[:space:]/])(${mod}|${mod//-/_})\\.ko" \
+                "$kdir/modules.dep"; then
                 ok "modules.dep references $mod"
             else
                 fail "kernel $kver: modules.dep does not reference $mod"
@@ -367,24 +410,31 @@ fi
 
 echo "==> DT overlays"
 for rel in \
-    boot/firmware/overlays/cardputerzeroq-overlay.dtbo \
+    boot/firmware/overlays/cardputerq-overlay.dtbo \
     boot/firmware/overlays/jd9852a.dtbo; do
     check_file "$rel"
 done
-if [ -e "$MNT/boot/firmware/overlays/tca8418_m5stack.dtbo" ]; then
-    fail "unexpected Raspberry Pi-only overlay: /boot/firmware/overlays/tca8418_m5stack.dtbo"
-else
-    ok "no Raspberry Pi-only tca8418_m5stack.dtbo in overlays"
-fi
+check_absent "boot/firmware/overlays/tca8418_m5stack.dtbo" \
+    "Raspberry Pi-only overlay"
+check_absent "boot/firmware/overlays/cardputerzeroq-overlay.dtbo" \
+    "retired overlay name; upstream ships cardputerq-overlay.dtbo"
+
+echo "==> firmware"
+check_file "lib/firmware/bmi270-init-data.fw"
 
 echo "==> udev rules, keymap, uapi header"
 for rel in \
-    etc/udev/rules.d/99-cardputerzeroq-keyboard.rules \
-    etc/udev/rules.d/99-cardputer-zero-keyboard.rules \
+    etc/udev/rules.d/99-cardputerq-keyboard.rules \
+    etc/udev/rules.d/99-cardputerq-lcd.rules \
+    etc/udev/rules.d/99-cardputer-keyboard.rules \
     usr/share/keymaps/tca8418_keypad_m5stack_keymap.map \
     usr/include/linux/m5io-hub-uapi.h; do
     check_file "$rel"
 done
+check_absent "etc/udev/rules.d/99-cardputerzeroq-keyboard.rules" \
+    "retired rule name"
+check_absent "etc/udev/rules.d/99-cardputer-zero-keyboard.rules" \
+    "retired rule name"
 
 echo "==> audio stack"
 for rel in \
@@ -409,6 +459,7 @@ else
 fi
 
 echo "==> userspace tools"
+check_executable "usr/local/bin/m5hub_main_probe.py"
 check_executable "usr/local/bin/m5io_hubdev.py"
 check_executable "usr/local/bin/m5io_hub_ota.py"
 check_executable "usr/local/bin/cardputerzeroq-boot-mode"

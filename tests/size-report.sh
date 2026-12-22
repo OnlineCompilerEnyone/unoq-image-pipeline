@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# Produce a size report for the unpacked rootfs and EFI System Partition
-# images. Runs on the build host (needs root for the read-only loop mounts)
-# and is intended for CI.
+# Produce a size report for the unpacked rootfs, EFI System Partition and home
+# partition images. Runs on the build host (needs root for the read-only loop
+# mounts) and is intended for CI.
 #
 set -euo pipefail
 
@@ -14,9 +14,11 @@ WORK_DIR="${WORK_DIR:-work}"
 DIST_DIR="${DIST_DIR:-dist}"
 ROOTFS_PARTITION="${ROOTFS_PARTITION:-disk-sdcard.img2}"
 ESP_PARTITION="${ESP_PARTITION:-disk-sdcard.img1}"
+HOME_PARTITION="${HOME_PARTITION:-disk-sdcard.img3}"
 
 img="$(find "$WORK_DIR/upstream" -type f -name "$ROOTFS_PARTITION" -print -quit 2>/dev/null || true)"
 esp_img="$(find "$WORK_DIR/upstream" -type f -name "$ESP_PARTITION" -print -quit 2>/dev/null || true)"
+home_img="$(find "$WORK_DIR/upstream" -type f -name "$HOME_PARTITION" -print -quit 2>/dev/null || true)"
 [ -n "$img" ] || {
     echo "rootfs image not found under $WORK_DIR/upstream" >&2
     exit 1
@@ -24,7 +26,12 @@ esp_img="$(find "$WORK_DIR/upstream" -type f -name "$ESP_PARTITION" -print -quit
 
 MNT="$(mktemp -d)"
 ESP_MNT=""
+HOME_MNT=""
 cleanup() {
+    if [ -n "${HOME_MNT:-}" ]; then
+        umount "$HOME_MNT" 2>/dev/null || true
+        rmdir "$HOME_MNT" 2>/dev/null || true
+    fi
     if [ -n "${ESP_MNT:-}" ]; then
         umount "$ESP_MNT" 2>/dev/null || true
         rmdir "$ESP_MNT" 2>/dev/null || true
@@ -42,6 +49,15 @@ if [ -n "$esp_img" ]; then
     else
         echo "warning: could not mount ESP $esp_img" >&2
         rmdir "$esp_tmp" 2>/dev/null || true
+    fi
+fi
+if [ -n "$home_img" ]; then
+    home_tmp="$(mktemp -d)"
+    if mount -o loop,ro "$home_img" "$home_tmp"; then
+        HOME_MNT="$home_tmp"
+    else
+        echo "warning: could not mount home partition $home_img" >&2
+        rmdir "$home_tmp" 2>/dev/null || true
     fi
 fi
 mkdir -p "$DIST_DIR"
@@ -111,11 +127,14 @@ report="$DIST_DIR/size-report.txt"
     for rel in \
         etc/systemd/system/cpq-audio-gpio.service \
         etc/systemd/system/multi-user.target.wants/cpq-audio-gpio.service \
-        etc/udev/rules.d/99-cardputer-zero-keyboard.rules \
-        etc/udev/rules.d/99-cardputerzeroq-keyboard.rules \
+        etc/udev/rules.d/99-cardputer-keyboard.rules \
+        etc/udev/rules.d/99-cardputerq-keyboard.rules \
+        etc/udev/rules.d/99-cardputerq-lcd.rules \
         etc/wireplumber/wireplumber.conf.d/50-cpq-s16.conf \
+        lib/firmware/bmi270-init-data.fw \
         usr/include/linux/m5io-hub-uapi.h \
         usr/local/bin/cpq-audio-gpio.sh \
+        usr/local/bin/m5hub_main_probe.py \
         usr/local/bin/m5io_hubdev.py \
         usr/local/bin/m5io_hub_ota.py \
         usr/share/alsa/ucm2/Qualcomm/qcm2290/Arduino-Imola-HiFi.conf \
@@ -128,6 +147,44 @@ report="$DIST_DIR/size-report.txt"
             printf 'missing %8s  %s\n' '-' "$rel"
         fi
     done | sort -k3 || true
+
+    echo
+    echo "## APPLaunch launcher"
+    echo "-- /etc/buildinfo (launcher)"
+    if [ -f "$MNT/etc/buildinfo" ]; then
+        grep -E '^LAUNCHER_' "$MNT/etc/buildinfo" 2>/dev/null | sort || true
+    else
+        echo "missing /etc/buildinfo"
+    fi
+    echo "-- launcher files"
+    for rel in \
+        usr/share/APPLaunch/bin/M5CardputerZero-APPLaunch \
+        usr/share/APPLaunch/bin/LaunchWizard \
+        usr/lib/systemd/user/APPLaunch.service \
+        etc/systemd/system/user@1000.service.d/10-cardputerzeroq.conf \
+        etc/udev/rules.d/10-cardputerzeroq-backlight.rules \
+        etc/tmpfiles.d/applaunch-power.conf \
+        var/cache/APPLaunch/updates/installed.deb; do
+        if [ -e "$MNT/$rel" ]; then
+            size="$(stat -Lc '%s' "$MNT/$rel" 2>/dev/null || echo '?')"
+            printf 'present %8s  %s\n' "$size" "$rel"
+        else
+            printf 'missing %8s  %s\n' '-' "$rel"
+        fi
+    done | sort -k3 || true
+    if [ -n "${HOME_MNT:-}" ]; then
+        echo "-- home partition: $(basename "$home_img")"
+        ls -lh "$home_img" 2>/dev/null || true
+        home_link="$HOME_MNT/.config/systemd/user/default.target.wants/APPLaunch.service"
+        if [ -L "$home_link" ]; then
+            printf 'present %8s  %s -> %s\n' "$(stat -c '%s' "$home_link" 2>/dev/null || echo '?')" \
+                ".config/systemd/user/default.target.wants/APPLaunch.service" "$(readlink "$home_link")"
+        else
+            echo "missing - .config/systemd/user/default.target.wants/APPLaunch.service"
+        fi
+    else
+        echo "-- home partition not found or not mounted (${HOME_PARTITION:-disk-sdcard.img3})"
+    fi
 
     echo
     echo "## EFI boot"

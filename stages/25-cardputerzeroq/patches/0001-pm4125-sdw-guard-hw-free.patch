@@ -6,8 +6,8 @@ sdw_stream_remove_slave() unconditionally; a second hw_free() triggered by a
 DAPM-driven route change would then remove a stale stream. 7.2.11 returns
 early when no stream is attached and clears sdw_priv->sruntime after removal.
 
---- a/modules/CardputerZeroQ/audio/kernel/pm4125.c
-+++ b/modules/CardputerZeroQ/audio/kernel/pm4125.c
+--- a/modules/CardputerQ/audio/kernel/pm4125.c
++++ b/modules/CardputerQ/audio/kernel/pm4125.c
 @@ -1720,8 +1720,16 @@
  {
  	struct pm4125_priv *pm4125 = dev_get_drvdata(dai->dev);

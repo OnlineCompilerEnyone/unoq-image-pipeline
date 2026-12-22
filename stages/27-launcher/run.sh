@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+#
+# 27-launcher: build or fetch the CardputerZero APPLaunch (launcher) arm64
+# .deb and install it into the UNO Q rootfs.
+#
+# The launcher repository cross-compiles its five aarch64 projects on the
+# x86_64 build host with aarch64-linux-gnu-gcc and packages them with
+# scripts/build_cardputerzero_release_local.sh. This stage pins the launcher
+# source (LAUNCHER_REF) and its package version (LAUNCHER_VERSION), or accepts
+# a prebuilt package through LAUNCHER_DEB_FILE / LAUNCHER_DEB_URL+SHA256.
+#
+# The package is installed inside the arm64 chroot while the separate
+# /home/arduino partition (HOME_PARTITION) is mounted at its real mountpoint,
+# so the per-user systemd enable link and the launcher settings live on the
+# home partition. In kiosk mode (default) the stage also:
+#   - enables linger for the launcher user (UID 1000) so APPLaunch.service
+#     starts from default.target without a desktop login,
+#   - disables LightDM and selects multi-user.target so X doesn't take DRM,
+#   - orders user@1000 after local-fs.target and cpq-audio-gpio.service,
+#   - grants the launcher user's group write access to the panel backlight,
+#   - writes an applaunch-power tmpfiles override for the UNO Q gpiod group,
+#   - leaves Arduino's adbd configuration untouched (only CardputerZero's own
+#     cardputer-adb-hotplug unit is removed).
+#
+# Provenance is appended to /etc/buildinfo as LAUNCHER_* keys.
+#
+set -euo pipefail
+
+# shellcheck source=../../lib/common.sh
+source "$REPO_ROOT/lib/common.sh"
+# shellcheck source=../../lib/chroot.sh
+source "$REPO_ROOT/lib/chroot.sh"
+source_state "$WORK_DIR/upstream.env"
+source_state "$WORK_DIR/image.env"
+
+if [ "${LAUNCHER_ENABLE:-yes}" != "yes" ]; then
+    log "LAUNCHER_ENABLE=${LAUNCHER_ENABLE:-}; skipping APPLaunch launcher"
+    exit 0
+fi
+
+require_cmd mount umount chroot mountpoint dpkg-deb sha256sum dumpe2fs awk sed find \
+    install mktemp readlink tr cat dirname rm mkdir
+
+LAUNCHER_USER="${LAUNCHER_USER:-arduino}"
+LAUNCHER_KIOSK="${LAUNCHER_KIOSK:-yes}"
+HOME_PARTITION="${HOME_PARTITION:-}"
+[ -n "$LAUNCHER_USER" ] || die "LAUNCHER_USER is not set"
+[ -n "${LAUNCHER_VERSION:-}" ] || die "LAUNCHER_VERSION is not set"
+[ -n "$HOME_PARTITION" ] ||
+    die "HOME_PARTITION is not set (needed for the launcher user's home and systemd link)"
+case "$LAUNCHER_KIOSK" in
+    yes | no) ;;
+    *) die "LAUNCHER_KIOSK must be yes or no, got: $LAUNCHER_KIOSK" ;;
+esac
+
+SUDO=()
+if [ "$(id -u)" -ne 0 ]; then
+    SUDO=(sudo)
+fi
+
+if [ "$(uname -m)" != "aarch64" ] && [ ! -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]; then
+    die "arm64 binfmt is not registered (needed to run the installer in the chroot)"
+fi
+
+# --- Obtain the package on the build host -----------------------------------
+
+DEB=""
+LAUNCHER_SOURCE=""
+LAUNCHER_REPO="prebuilt"
+LAUNCHER_COMMIT="unknown"
+
+if [ -n "${LAUNCHER_DEB_FILE:-}" ] && [ -n "${LAUNCHER_DEB_URL:-}" ]; then
+    die "set only one of LAUNCHER_DEB_FILE and LAUNCHER_DEB_URL"
+fi
+
+if [ -n "${LAUNCHER_DEB_FILE:-}" ]; then
+    case "$LAUNCHER_DEB_FILE" in
+        /*) DEB="$LAUNCHER_DEB_FILE" ;;
+        *) DEB="$REPO_ROOT/$LAUNCHER_DEB_FILE" ;;
+    esac
+    [ -f "$DEB" ] || die "LAUNCHER_DEB_FILE does not exist: $LAUNCHER_DEB_FILE"
+    if [ -n "${LAUNCHER_SHA256:-}" ]; then
+        expected_sha="$(printf '%s' "$LAUNCHER_SHA256" | tr '[:upper:]' '[:lower:]')"
+        [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]] ||
+            die "LAUNCHER_SHA256 must be a 64-character hex digest"
+        actual_sha="$(sha256sum "$DEB" | awk '{print $1}')"
+        [ "$actual_sha" = "$expected_sha" ] ||
+            die "launcher package sha256 mismatch: expected $expected_sha, got $actual_sha"
+    fi
+    LAUNCHER_SOURCE="file"
+    log "Using prebuilt launcher package: $DEB"
+elif [ -n "${LAUNCHER_DEB_URL:-}" ]; then
+    require_cmd curl
+    expected_sha="${LAUNCHER_SHA256:-}"
+    [ -n "$expected_sha" ] ||
+        die "LAUNCHER_DEB_URL requires LAUNCHER_SHA256 (refusing an unverified download)"
+    expected_sha="$(printf '%s' "$expected_sha" | tr '[:upper:]' '[:lower:]')"
+    [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]] ||
+        die "LAUNCHER_SHA256 must be a 64-character hex digest"
+
+    filename="${LAUNCHER_DEB_URL##*/}"
+    filename="${filename%%\?*}"
+    case "$filename" in
+        *.deb) ;;
+        *) filename="applaunch_arm64.deb" ;;
+    esac
+    DEB_DIR="$WORK_DIR/launcher-deb"
+    mkdir -p "$DEB_DIR"
+    DEB="$DEB_DIR/$filename"
+    if [ -f "$DEB" ] && [ "$(sha256sum "$DEB" | awk '{print $1}')" = "$expected_sha" ]; then
+        log "Using cached launcher package: $DEB"
+    else
+        log "Downloading launcher package: $LAUNCHER_DEB_URL"
+        curl -fsSL --retry 5 --retry-all-errors --connect-timeout 15 --max-time 600 \
+            -o "$DEB.tmp" -L "$LAUNCHER_DEB_URL"
+        actual_sha="$(sha256sum "$DEB.tmp" | awk '{print $1}')"
+        if [ "$actual_sha" != "$expected_sha" ]; then
+            rm -f "$DEB.tmp"
+            die "launcher package sha256 mismatch: expected $expected_sha, got $actual_sha"
+        fi
+        mv -f "$DEB.tmp" "$DEB"
+    fi
+    LAUNCHER_SOURCE="url"
+else
+    [ -n "${LAUNCHER_REPO_URL:-}" ] || die "LAUNCHER_REPO_URL is not set"
+    [ -n "${LAUNCHER_REF:-}" ] || die "LAUNCHER_REF is not set"
+
+    LAUNCHER_SRC="${LAUNCHER_SRC_DIR:-$WORK_DIR/launcher-src}"
+    LAUNCHER_OUT="$WORK_DIR/launcher-deb"
+    LAUNCHER_GH_CACHE="${LAUNCHER_GH_CACHE:-${CACHE_DIR:-$REPO_ROOT/cache}/launcher-github-source}"
+    SCONS_BIN="${LAUNCHER_SCONS:-${SCONS:-scons}}"
+
+    log "Building APPLaunch $LAUNCHER_VERSION from $LAUNCHER_REPO_URL @ $LAUNCHER_REF"
+    SCONS="$SCONS_BIN" \
+        LAUNCHER_GH_CACHE="$LAUNCHER_GH_CACHE" \
+        LAUNCHER_JOBS="${LAUNCHER_JOBS:-}" \
+        bash "$STAGE_DIR/build-launcher.sh" \
+        "$LAUNCHER_SRC" "$LAUNCHER_OUT" "$LAUNCHER_REPO_URL" "$LAUNCHER_REF" \
+        "$LAUNCHER_VERSION" "${LAUNCHER_REVISION:-m5stack1}" "${LAUNCHER_CHANNEL:-cpq}"
+
+    DEB="$(cat "$LAUNCHER_OUT/applaunch-package.path")"
+    LAUNCHER_COMMIT="$(cat "$LAUNCHER_OUT/launcher-commit.txt")"
+    LAUNCHER_SOURCE="source"
+    LAUNCHER_REPO="$LAUNCHER_REPO_URL"
+fi
+
+[ -f "$DEB" ] || die "launcher package not found: $DEB"
+dpkg-deb --info "$DEB" >/dev/null 2>&1 || die "not a valid Debian package: $DEB"
+
+PKG_NAME="$(dpkg-deb -f "$DEB" Package)"
+PKG_ARCH="$(dpkg-deb -f "$DEB" Architecture)"
+PKG_VERSION="$(dpkg-deb -f "$DEB" Version)"
+[ "$PKG_NAME" = "applaunch" ] ||
+    die "unexpected launcher package name '$PKG_NAME' (expected applaunch)"
+[ "$PKG_ARCH" = "arm64" ] ||
+    die "unexpected launcher package architecture '$PKG_ARCH' (expected arm64)"
+if [ "$PKG_VERSION" != "$LAUNCHER_VERSION" ]; then
+    die "launcher package version '$PKG_VERSION' does not match LAUNCHER_VERSION '$LAUNCHER_VERSION'"
+fi
+DEB_SHA256="$(sha256sum "$DEB" | awk '{print $1}')"
+log "APPLaunch package: $PKG_NAME $PKG_VERSION $PKG_ARCH (sha256 $DEB_SHA256)"
+
+# --- Mount rootfs and the separate home partition ---------------------------
+
+[ "$HOME_PARTITION" != "${ROOTFS_PARTITION:-disk-sdcard.img2}" ] ||
+    die "HOME_PARTITION must not be the rootfs partition (${ROOTFS_PARTITION:-disk-sdcard.img2})"
+[ "$HOME_PARTITION" != "${ESP_PARTITION:-disk-sdcard.img1}" ] ||
+    die "HOME_PARTITION must not be the ESP partition (${ESP_PARTITION:-disk-sdcard.img1})"
+HOME_IMG="$(dirname "$ROOTFS_IMG")/$HOME_PARTITION"
+if [ ! -f "$HOME_IMG" ]; then
+    HOME_IMG="$(find "$EXTRACT_DIR" -type f -name "$HOME_PARTITION" -print -quit 2>/dev/null || true)"
+fi
+[ -n "$HOME_IMG" ] && [ -f "$HOME_IMG" ] ||
+    die "home partition image not found: $HOME_PARTITION"
+[ "$(readlink -f "$HOME_IMG")" != "$(readlink -f "$ROOTFS_IMG")" ] ||
+    die "home partition image resolves to the rootfs image: $HOME_IMG"
+
+MNT="$WORK_DIR/rootfs"
+HOME_MOUNTED=0
+HOME_MNT=""
+TMP_DIR="$(mktemp -d)"
+
+cleanup() {
+    local rc="$1"
+    local sub
+    set +e
+    if [ "$HOME_MOUNTED" -eq 1 ] && mountpoint -q "$HOME_MNT" 2>/dev/null; then
+        "${SUDO[@]}" umount "$HOME_MNT" || {
+            warn "failed to unmount $HOME_MNT; trying lazy unmount"
+            "${SUDO[@]}" umount -l "$HOME_MNT" 2>/dev/null || rc=1
+        }
+        if mountpoint -q "$HOME_MNT" 2>/dev/null; then
+            warn "home mount is still present: $HOME_MNT"
+            rc=1
+        fi
+    fi
+    chroot_teardown "$MNT"
+    set +e
+    # chroot_teardown ignores individual umount failures; verify that no
+    # loop/bind mount survived so a failed run never leaks one. Check nested
+    # bind mounts before the rootfs so a lazy rootfs detach cannot hide them.
+    for sub in /dev/pts /dev /proc /sys ""; do
+        if mountpoint -q "$MNT$sub" 2>/dev/null; then
+            warn "mount still present after chroot_teardown: $MNT$sub; retrying lazy unmount"
+            "${SUDO[@]}" umount -l "$MNT$sub" 2>/dev/null || rc=1
+        fi
+        if mountpoint -q "$MNT$sub" 2>/dev/null; then
+            warn "failed to unmount $MNT$sub"
+            rc=1
+        fi
+    done
+    rm -rf "$TMP_DIR"
+    return "$rc"
+}
+trap 'rc=$?; cleanup "$rc" || true; exit "$rc"' EXIT
+
+chroot_setup "$ROOTFS_IMG" "$MNT"
+
+# The package targets UID 1000; verify the image's launcher user and home
+# before mounting the home image over the rootfs mountpoint.
+LAUNCHER_PASSWD_UID="$(awk -F: -v u="$LAUNCHER_USER" '$1 == u {print $3; exit}' "$MNT/etc/passwd")"
+LAUNCHER_PASSWD_HOME="$(awk -F: -v u="$LAUNCHER_USER" '$1 == u {print $6; exit}' "$MNT/etc/passwd")"
+[ -n "$LAUNCHER_PASSWD_UID" ] || die "launcher user '$LAUNCHER_USER' not found in /etc/passwd"
+[ "$LAUNCHER_PASSWD_UID" = "1000" ] ||
+    die "launcher user '$LAUNCHER_USER' has UID $LAUNCHER_PASSWD_UID; expected UID 1000"
+case "$LAUNCHER_PASSWD_HOME" in
+    /*) [ "$LAUNCHER_PASSWD_HOME" != "/" ] ||
+            die "launcher user '$LAUNCHER_USER' has home '/'" ;;
+    *) die "launcher user '$LAUNCHER_USER' has a non-absolute home: '$LAUNCHER_PASSWD_HOME'" ;;
+esac
+
+# The home image is mounted over the rootfs mountpoint; require the image's
+# fstab to name the same UUID so a misconfigured HOME_PARTITION cannot mount
+# the wrong filesystem over /home/arduino.
+FSTAB_HOME_SRC="$(awk -v m="$LAUNCHER_PASSWD_HOME" '
+    { mp = $2; sub(/\/$/, "", mp) }
+    mp == m { print $1; exit }
+' "$MNT/etc/fstab" 2>/dev/null || true)"
+[ -n "$FSTAB_HOME_SRC" ] ||
+    die "no /etc/fstab entry for launcher home $LAUNCHER_PASSWD_HOME"
+case "$FSTAB_HOME_SRC" in
+    UUID=*)
+        fstab_home_uuid="${FSTAB_HOME_SRC#UUID=}"
+        home_fs_uuid="$(dumpe2fs -h "$HOME_IMG" 2>/dev/null |
+            awk -F': *' '/^Filesystem UUID:/ { print $2; exit }' || true)"
+        [ -n "$home_fs_uuid" ] || die "cannot read filesystem UUID of $HOME_IMG"
+        [ "$fstab_home_uuid" = "$home_fs_uuid" ] ||
+            die "home image UUID $home_fs_uuid does not match /etc/fstab entry $FSTAB_HOME_SRC"
+        ;;
+    *)
+        die "unsupported /etc/fstab source for $LAUNCHER_PASSWD_HOME: $FSTAB_HOME_SRC (expected UUID=...)"
+        ;;
+esac
+
+HOME_MNT="$MNT$LAUNCHER_PASSWD_HOME"
+"${SUDO[@]}" mkdir -p "$HOME_MNT"
+
+log "Mounting home partition $HOME_IMG on $HOME_MNT"
+"${SUDO[@]}" mount -o loop "$HOME_IMG" "$HOME_MNT"
+HOME_MOUNTED=1
+
+# --- Install in the chroot --------------------------------------------------
+
+log "Installing APPLaunch in the arm64 chroot"
+"${SUDO[@]}" install -d -m 0755 "$MNT/tmp"
+"${SUDO[@]}" install -m 0644 "$DEB" "$MNT/tmp/unoq-applaunch.deb"
+"${SUDO[@]}" install -m 0755 "$STAGE_DIR/install-in-chroot.sh" \
+    "$MNT/tmp/unoq-launcher-install.sh"
+
+"${SUDO[@]}" install -d -m 0755 "$MNT/etc/udev/rules.d"
+"${SUDO[@]}" install -m 0644 "$STAGE_DIR/files/10-cardputerzeroq-backlight.rules" \
+    "$MNT/etc/udev/rules.d/10-cardputerzeroq-backlight.rules"
+"${SUDO[@]}" install -d -m 0755 "$MNT/etc/tmpfiles.d"
+"${SUDO[@]}" install -m 0644 "$STAGE_DIR/files/applaunch-power.conf" \
+    "$MNT/etc/tmpfiles.d/applaunch-power.conf"
+
+chroot_run "$MNT" \
+    LAUNCHER_PACKAGE=/tmp/unoq-applaunch.deb \
+    LAUNCHER_USER="$LAUNCHER_USER" \
+    LAUNCHER_UID=1000 \
+    LAUNCHER_KIOSK="$LAUNCHER_KIOSK" \
+    /bin/bash /tmp/unoq-launcher-install.sh
+
+"${SUDO[@]}" rm -f "$MNT/tmp/unoq-launcher-install.sh" "$MNT/tmp/unoq-applaunch.deb"
+
+# --- Record provenance ------------------------------------------------------
+
+log "Recording launcher provenance in /etc/buildinfo"
+if [ -f "$MNT/etc/buildinfo" ]; then
+    # Keep the LAUNCHER_ADB_* lines written by install-in-chroot.sh; replace
+    # only the keys this stage owns so reruns stay idempotent.
+    awk '!/^LAUNCHER_(PACKAGE|VERSION|SHA256|SOURCE|REPO|COMMIT|USER|KIOSK)=/' \
+        "$MNT/etc/buildinfo" >"$TMP_DIR/buildinfo"
+else
+    : >"$TMP_DIR/buildinfo"
+fi
+{
+    printf 'LAUNCHER_PACKAGE=%s\n' "$PKG_NAME"
+    printf 'LAUNCHER_VERSION=%s\n' "$PKG_VERSION"
+    printf 'LAUNCHER_SHA256=%s\n' "$DEB_SHA256"
+    printf 'LAUNCHER_SOURCE=%s\n' "$LAUNCHER_SOURCE"
+    printf 'LAUNCHER_REPO=%s\n' "$LAUNCHER_REPO"
+    printf 'LAUNCHER_COMMIT=%s\n' "$LAUNCHER_COMMIT"
+    printf 'LAUNCHER_USER=%s\n' "$LAUNCHER_USER"
+    printf 'LAUNCHER_KIOSK=%s\n' "$LAUNCHER_KIOSK"
+} >>"$TMP_DIR/buildinfo"
+"${SUDO[@]}" install -m 0644 "$TMP_DIR/buildinfo" "$MNT/etc/buildinfo"
+
+"${SUDO[@]}" sync
+cleanup 0 || die "failed to unmount home/rootfs after installing APPLaunch"
+trap - EXIT
+log "APPLaunch $PKG_VERSION installed ($LAUNCHER_SOURCE; kiosk=$LAUNCHER_KIOSK)"

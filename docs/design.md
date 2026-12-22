@@ -4,8 +4,9 @@
 
 Produce a product-specific UNO Q image while keeping the vendor bootloader,
 kernel, stock DTB, boot entries and partition layout. The pipeline modifies
-the ext4 root filesystem (`disk-sdcard.img2`) and the FAT32 ESP
-(`disk-sdcard.img1`).
+the ext4 root filesystem (`disk-sdcard.img2`), the FAT32 ESP
+(`disk-sdcard.img1`) and the ext4 home partition (`disk-sdcard.img3`) for the
+launcher's per-user enable link.
 
 On top of that, the image carries the CardputerZeroQ driver stack (stage
 `25-cardputerzeroq`): kernel modules built against the image's own kernel,
@@ -13,7 +14,10 @@ DT overlays, udev/keymap/UAPI files and the audio userspace glue, with
 provenance recorded in `/etc/buildinfo`. Stage `26-efi-boot` activates the
 stack by installing a merged DTB and a second systemd-boot entry on the ESP
 and making it the default boot scheme while leaving the stock entry as the
-fallback.
+fallback. Stage `27-launcher` cross-builds the pinned CardputerZero APPLaunch
+launcher on the build host, installs its arm64 `.deb` in the rootfs and
+configures the kiosk startup path (user service on UID 1000, linger, no
+LightDM) while leaving Arduino's `adbd` configuration intact.
 
 ## Non-goals
 
@@ -26,16 +30,29 @@ fallback.
 - Replacing the vendor bootloader, kernel, stock DTB or stock boot entries.
   Stage 26 only adds a new DTB file and a new systemd-boot entry and switches
   `loader.conf` default/timeout; the stock scheme remains as the fallback.
-- MCU firmware (App/IAP/OTA images) and the spidev boot mode. Those are
-  separate upstream/manual steps.
+- MCU firmware (App/IAP/OTA images) and the spidev boot mode; upstream's
+  raw-spidev IAP helper (`scripts/cardputerq/device/spidev_iap_flash.py`) is
+  not installed. Those are separate upstream/manual steps.
 - Cross-compiling the CardputerZeroQ modules from the x86_64 build host. The
   headers package ships arm64 build tools, so the modules are built inside
   the arm64 chroot.
+- Enabling the launcher's Raspberry Pi OOBE (`LaunchWizard.service`). Its
+  service contract expects `raspi-config`, `piwiz` and `rpi-first-boot-wizard`
+  autologin, which do not exist on UNO Q. The binary is installed by the
+  package but the OOBE service is not enabled; Arduino's user/first-boot
+  setup is kept.
+- Replacing Arduino's ADB stack. `adbd` and `/adb_keys` are left as shipped;
+  only CardputerZero's `cardputer-adb-hotplug` unit is removed.
+- Designing a new on-device update/OOBE policy. The launcher's own updater is
+  installed by its package and runs against the `launcher-latest` release
+  channel; the image does not add an A/B or rollback scheme.
 
 ## Invariants
 
-1. **Filesystem UUID is stable.** `30-clean` asserts it did not change.
-   `/etc/fstab` and the boot chain may reference it. Never `mkfs` the image.
+1. **Filesystem UUIDs are stable.** `30-clean` asserts the rootfs UUID did not
+   change; the home partition's UUID must also stay unchanged because
+   `/etc/fstab` references it by UUID. Never `mkfs` or `tune2fs -U` either
+   image.
 2. **The tar layout is stable.** `40-repack` tars the top-level entries of the
    extracted upstream tree, preserving the original directory name and the
    `disk-sdcard.img2` file name. `arduino-flasher-cli` accepts the result.
@@ -46,12 +63,19 @@ fallback.
    upstream version, upstream sha256 and build timestamp; stage 25 appends
    `CPQ_REPO`, `CPQ_COMMIT`, `CPQ_KVERS` and `CPQ_PATCHES`, and stage 26
    appends `CPQ_EFI_DTB`, `CPQ_EFI_ENTRY`, `CPQ_BOOT_TIMEOUT` and
-   `CPQ_STOCK_ENTRY`.
+   `CPQ_STOCK_ENTRY`. Stage 27 appends `LAUNCHER_PACKAGE`, `LAUNCHER_VERSION`,
+   `LAUNCHER_SHA256`, `LAUNCHER_SOURCE`, `LAUNCHER_REPO`, `LAUNCHER_COMMIT`,
+   `LAUNCHER_USER`, `LAUNCHER_KIOSK` and the ADB preservation keys
+   (`LAUNCHER_ADBD_*`, `LAUNCHER_ADB_KEYS_*`).
 5. **Pinned inputs.** `UPSTREAM_VERSION` + `UPSTREAM_SHA256` are checked
    against `info.json`; a mismatch fails the build. `CPQ_REF` pins the
-   CardputerZeroQ driver source; bump it together with a verified build.
+   CardputerZeroQ driver source on `m5stack-linux-dtoverlays` `main`; bump it
+   together with a verified build after checking `git ls-remote <url> main`.
    Local backports live in `stages/25-cardputerzeroq/patches/` and are
    recorded as `CPQ_PATCHES`.
+   The launcher defaults to building a pinned `LAUNCHER_REF` at
+   `LAUNCHER_VERSION`; a prebuilt override requires a sha256 for URLs and the
+   package `Version` must match `LAUNCHER_VERSION`.
 6. **Driver modules match the image kernel.** Stage 25 builds inside the
    arm64 chroot against `linux-headers-<kver>` from the image's apt repo,
    always includes the boot kernel from `info.json`, runs `depmod`, and fails
@@ -72,15 +96,29 @@ fallback.
    never regenerates U-Boot `boot.img` or changes the partition layout.
 9. **Merged DTB comes from the image's own DTB.** Stage 25 merges the boot
    kernel's `/usr/lib/linux-image-<kver>/qcom/qrb2210-arduino-imola.dtb` with
-   `qrb2210-arduino-imola-video_sound-usbc.dtbo`, `cardputerzeroq-overlay.dtbo`
+   `qrb2210-arduino-imola-video_sound-usbc.dtbo`, `cardputerq-overlay.dtbo`
    and `jd9852a.dtbo`, and fails unless the result enables SE0 SPI, disables
    SE0 I2C and the ANX7625 encoder, binds `spidev@0` to `m5stack,m5io-hub`
-   and contains `elida,jd9852`. Stage 26 installs only this merged DTB.
+   and contains `elida,jd9852` and `m5stack,bq27220-m5`. Stage 26 installs
+   only this merged DTB.
 10. **Stock scheme remains selectable.** The stock boot-kernel entry stays in
     place as the default-device-tree fallback. `loader.conf` selects the
     driver entry by default with `timeout 0` (menu forced by holding a key),
     and `cardputerzeroq-boot-mode {normal|driver|stock|status}` switches the
     default on the device without depending on `/etc/machine-id`.
+11. **The launcher is installed for UID 1000 without changing ADB.** The
+    package is validated (`applaunch`, arm64, expected version) before
+    installation. Its user unit is enabled only for the launcher user on the
+    persistent home partition; no global `/etc/systemd/user` enable link is
+    shipped. In kiosk mode LightDM is disabled and `default.target` is
+    `multi-user.target`; `adbd.service` and `/adb_keys` are left as the
+    upstream image provides them, and `cardputer-adb-hotplug.service` is not
+    shipped/enabled.
+12. **Launcher hardware depends on the boot scheme.** The launcher's compiled
+    `cpos` defaults expect the CardputerQ JD9852 panel (`/dev/fb_lcd` from
+    `msm_dpu`), the M5IO-hub keyboard/backlight and `m5io-hub-gpio`. These
+    exist only under the merged DTB installed by stage 26; the stock boot
+    entry remains a fallback for stock hardware, not a launcher target.
 
 ## Stage contract
 
@@ -93,8 +131,8 @@ fallback.
 - `work/artifact.env`: `ARTIFACT`, `ARTIFACT_SHA256`, `VERSION`
 
 Stages run in sorted order: `00-fetch` → `10-extract` → `20-customize` →
-`25-cardputerzeroq` → `26-efi-boot` → `30-clean` → `40-repack` →
-`50-publish`.
+`25-cardputerzeroq` → `26-efi-boot` → `27-launcher` → `30-clean` →
+`40-repack` → `50-publish`.
 
 `25-cardputerzeroq` uses `lib/chroot.sh` for the mount/chroot lifecycle. It
 sources the helpers, loop-mounts the rootfs, binds `/dev`, `/dev/pts`,
@@ -119,25 +157,48 @@ stock entries untouched, appends the `CPQ_EFI_*`/`CPQ_BOOT_TIMEOUT`/
 `CPQ_STOCK_ENTRY` lines to `/etc/buildinfo`, and is rerunnable with
 `--only 26-efi-boot`.
 
+`27-launcher` obtains the launcher `.deb` on the host: by default it runs
+`stages/27-launcher/build-launcher.sh` for the pinned `LAUNCHER_REF`/version
+(reusing `cache/launcher-github-source` for the launcher SDK/third-party
+downloads), or uses `LAUNCHER_DEB_FILE` / `LAUNCHER_DEB_URL`+`SHA256`. It then
+mounts the rootfs with `lib/chroot.sh`, mounts `HOME_PARTITION` at the
+launcher user's `/home/arduino` mountpoint, copies the package and
+`install-in-chroot.sh`, installs the backlight rule and tmpfiles override,
+and runs `dpkg -i` plus the user/kiosk setup inside the chroot. The
+EXIT trap unmounts the home image first and then calls `chroot_teardown`. It
+appends the `LAUNCHER_*` keys to `/etc/buildinfo` and leaves no new state
+file; `LAUNCHER_ENABLE=no` skips it. It is rerunnable with
+`--only 27-launcher` once earlier state exists. The stage does not create new
+static state for later stages; its output is the modified rootfs, the home
+partition and the buildinfo lines.
+
 Stages are individually rerunnable as long as the state files exist. The
 directories `work/`, `cache/` and `dist/` are git-ignored.
 
 ## CardputerZeroQ driver stage
 
 Stage `25-cardputerzeroq` adds M5Stack CardputerZeroQ hardware support to the
-rootfs between customization and cleanup.
+rootfs between customization and cleanup. Upstream calls the platform
+**Cardputer.Q** and keeps its sources in `modules/CardputerQ/`; the pipeline
+keeps **CardputerZeroQ** for the product, stage, config and EFI names (stage
+`25-cardputerzeroq`, `CPQ_*`, `cardputerzeroq.conf`,
+`qrb2210-arduino-imola-cardputerzeroq.dtb` and the boot-entry title).
 
 **Source and pinning.** `run.sh` sparse-fetches `m5stack-linux-dtoverlays`
-branch `cpQ` at `CPQ_REF` on the host (only `modules/CardputerZeroQ`,
-`modules/tca8418-1.0` and `modules/jd9852a`; currently
-`50271c60eb4bc5222e6f5b09a6b872c711d5403c`) into
-`work/cardputerzeroq-src`. It resolves the commit, warns if `CPQ_REF` is not
-a full commit, applies local backports from
-`stages/25-cardputerzeroq/patches/`, and copies the modules tree into the
-chroot. Bump `CPQ_REF` only together with a verified build. The only current
-backport is the 7.2.11 `pm4125_codec_free` guard against removing a stale
-SoundWire stream on a repeated `hw_free`; applied patches are recorded as
-`CPQ_PATCHES` in `/etc/buildinfo`.
+`main` at `CPQ_REF` on the host (the `cpQ` branch was merged into `main`;
+currently `ccc84b6392e4f37fa037205e7aa942042770f451`) into
+`work/cardputerzeroq-src`. The sparse checkout contains only the modules the
+build needs: `modules/CardputerQ`, `modules/tca8418-1.0`, `modules/jd9852a`,
+`modules/bq27220-1.0`, `modules/imu-1.0` and `modules/m5pmic`. `run.sh`
+resolves the commit, warns if `CPQ_REF` is not a full commit, applies local
+backports from `stages/25-cardputerzeroq/patches/`, and copies the modules
+tree into the chroot. Bump `CPQ_REF` only together with a verified build,
+after checking `git ls-remote <url> main`. The only current backport is the
+7.2.11 `pm4125_codec_free` guard against removing a stale SoundWire stream on
+a repeated `hw_free`, applied to `modules/CardputerQ/audio/kernel/pm4125.c`.
+Upstream `pm4125.c` is unchanged from the old `cpQ` branch, so the backport
+still applies; drop it once upstream `main` contains the fix. Applied
+patches are recorded as `CPQ_PATCHES` in `/etc/buildinfo`.
 
 **Kernels.** The boot kernel is derived from the `KERNEL` field selected from
 `info.json` (`linux-image-7.2.11-arduino1+` → `7.2.11-arduino1+`). It is
@@ -156,12 +217,32 @@ and runs `build-in-chroot.sh` inside the arm64 chroot:
   change a preinstalled package, the stage warns; it does not downgrade it.
 - Builds with the image's own compiler and headers, so vermagic matches the
   booting kernel. The upstream Makefiles default to `uname -r`, which inside
-  the chroot is the build host's kernel, so `ARCH=arm64`, `KERNELDIR`,
-  `KVER`, `OVERLAYDIR`, `ROOTFSPATH`, `EXTRADIR`, `TCA8418_DIR` and
-  `UPDATESDIR` are passed explicitly.
-- Cleans stale objects between kernels, installs the modules, runs
-  `depmod -a <kver>`, and verifies `modinfo -F vermagic` for every installed
-  `.ko`.
+  the chroot is the build host's kernel, so `ARCH=arm64`, `CROSS_COMPILE=`,
+  `KERNELDIR`, `KVER`, `ROOTFSPATH`, `EXTRADIR` and `OVERLAYDIR` are passed
+  explicitly. The sibling module dirs (`TCA8418_DIR`, `JD9852A_DIR`,
+  `BQ27220_DIR`, `IMU_DIR`, `M5PMIC_DIR`) and audio `UPDATESDIR` resolve
+  through the upstream defaults because `$SRC/modules` is copied as a whole.
+- Instead of reimplementing each upstream install command, it drives the
+  upstream `modules/CardputerQ/Makefile` targets. For every target kernel it
+  runs
+  `make -C modules/CardputerQ ... ROOTFSPATH=/ EXTRADIR=/lib/modules/<kver>/extra/m5io OVERLAYDIR=/boot/firmware/overlays KVER=<kver> install-drivers`,
+  which builds and installs the M5IO-HUB, TCA8418 keypad, JD9852A panel,
+  BQ27220, BMI270/BMM350 IMU (plus `bmi270-init-data.fw`), M5PMIC and audio
+  codec override modules plus audio userspace. Stale module objects are
+  cleaned between kernels, then `depmod -a <kver>` runs and
+  `modinfo -F vermagic` is checked for every installed `.ko`.
+- After the kernel loop it runs `install-dtbs install-rules install-uapi`
+  once with the boot kernel's headers, copies `jd9852a.dtbo` into
+  `/boot/firmware/overlays`, removes the Raspberry Pi-only
+  `tca8418_m5stack.dtbo`, creates the
+  `multi-user.target.wants/cpq-audio-gpio.service` symlink offline, installs
+  `modules/CardputerQ/tools/*.py` into `/usr/local/bin`, and merges the EFI
+  DTB.
+- `ROOTFSPATH=/` is deliberate: it makes the upstream Makefiles' device-side
+  `systemctl daemon-reload`/`enable` and `depmod` branches no-ops inside the
+  chroot, and the stage handles depmod and the enable symlink itself. The
+  upstream `install-dtb` target is not used because the ESP is a separate
+  image handled by stage 26.
 - Purges the packages added by the stage (detected with `dpkg-query`
   before/after), except `kmod` which stays as a runtime tool, then runs
   `apt-get clean`; build files under `/tmp/cardputerzeroq-build` are removed
@@ -175,17 +256,37 @@ and runs `build-in-chroot.sh` inside the arm64 chroot:
 
 | Path | Contents |
 |---|---|
-| `/lib/modules/<kver>/extra/m5io/` | `m5io-hub-{core,gpio,i2c,spi,backlight,uart,ir}.ko` (7 modules) and `tca8418_keypad_m5stack.ko` |
-| `/lib/modules/<kver>/extra/` | `panel-elida-jd9852a.ko` |
+| `/lib/modules/<kver>/extra/m5io/` | `m5io-hub-{core,gpio,i2c,spi,backlight,uart,ir}.ko` (7 modules), `tca8418_keypad_m5stack.ko`, `panel-elida-jd9852a.ko`, `m5_bq27xxx_battery.ko`, `m5_bq27xxx_battery_i2c.ko`, `bmi270_core.ko`, `bmi270_i2c.ko`, `bmc150_magn.ko`, `bmc150_magn_bmi270.ko`, `bmm350.ko`, `bmm350_i2c.ko`, `m5pmic.ko` (upstream uses one `EXTRADIR`; `panel-elida-jd9852a.ko` moved here from `extra/`) |
 | `/lib/modules/<kver>/updates/cardputerzeroq-audio/` | `snd-soc-pm4125.ko`, `snd-soc-wcd-mbhc.ko` (same names as the in-tree codecs; `updates/` wins in depmod order) |
-| `/boot/firmware/overlays/` | `cardputerzeroq-overlay.dtbo`, `jd9852a.dtbo` (the Raspberry Pi-only `tca8418_m5stack.dtbo` built by `install-tca8418` is removed: the QRB2210 keypad node is in `cardputerzeroq-overlay.dts`) |
-| `/etc/udev/rules.d/` | `99-cardputerzeroq-keyboard.rules`, `99-cardputer-zero-keyboard.rules` |
+| `/lib/firmware/` | `bmi270-init-data.fw` (BMI270 init data) |
+| `/boot/firmware/overlays/` | `cardputerq-overlay.dtbo`, `jd9852a.dtbo` (the Raspberry Pi-only `tca8418_m5stack.dtbo` installed by `install-tca8418` is removed: the QRB2210 keypad node is in `cardputerq-overlay.dts`) |
+| `/etc/udev/rules.d/` | `99-cardputerq-keyboard.rules`, `99-cardputerq-lcd.rules`, `99-cardputer-keyboard.rules` |
 | `/usr/share/keymaps/` | `tca8418_keypad_m5stack_keymap.map` |
 | `/usr/include/linux/` | `m5io-hub-uapi.h` |
 | `/usr/share/alsa/ucm2/` | `conf.d/qcm2290/Arduino-Imola-1.0.conf`, `Qualcomm/qcm2290/Arduino-Imola-HiFi.conf` |
 | `/etc/wireplumber/wireplumber.conf.d/` | `50-cpq-s16.conf` |
 | `/usr/local/bin/` | `cpq-audio-gpio.sh`, `m5hub_main_probe.py`, `m5io_hubdev.py`, `m5io_hub_ota.py` |
 | `/etc/systemd/system/` | `cpq-audio-gpio.service` plus the `multi-user.target.wants/` symlink |
+
+The raw-spidev IAP script under upstream
+`scripts/cardputerq/device/spidev_iap_flash.py` is not installed; spidev boot
+mode and MCU firmware flashing remain manual steps.
+
+Upstream's IMU recipe forces only `CONFIG_BMI270`, `CONFIG_BMI270_I2C`,
+`CONFIG_BMC150_MAGN`, `CONFIG_BMC150_MAGN_BMI270`, `CONFIG_BMM350` and
+`CONFIG_BMM350_I2C`. The extra variants (`bmi270_spi.ko`,
+`bmc150_magn_i2c.ko`, `bmc150_magn_spi.ko`) are only produced if the image
+kernel config enables `CONFIG_BMI270_SPI`, `CONFIG_BMC150_MAGN_I2C` and
+`CONFIG_BMC150_MAGN_SPI`; the pinned 7.2.11 kernel config leaves them unset,
+so the image carries the six modules above. The stage installs whatever
+upstream builds into `extra/m5io/` and the `vermagic` check covers every
+installed `.ko`.
+
+When rerunning on a rootfs that still carries files from the old `cpQ` layout,
+the stage also removes the superseded overlay and udev-rule filenames and the
+old `/lib/modules/<kver>/extra/panel-elida-jd9852a.ko` copy, so the image does
+not end up with both old and new names (the panel module now lives under
+`extra/m5io/`).
 
 `run.sh` appends `CPQ_REPO`, `CPQ_COMMIT`, `CPQ_KVERS` and `CPQ_PATCHES` to
 `/etc/buildinfo`.
@@ -231,7 +332,7 @@ merged):
 ```
 qrb2210-arduino-imola.dtb                              (rootfs, image)
   + qrb2210-arduino-imola-video_sound-usbc.dtbo        (rootfs, image)
-  + cardputerzeroq-overlay.dtbo                        (built by stage 25)
+  + cardputerq-overlay.dtbo                            (built by stage 25)
   + jd9852a.dtbo                                       (built by stage 25)
   = qrb2210-arduino-imola-cardputerzeroq.dtb
 ```
@@ -244,7 +345,11 @@ four files. The stage fails unless the result passes:
 - `i2c@4a80000` (SE0 I2C) `status` = `disabled`,
 - `i2c@4a84000/encoder@58` (ANX7625 bridge) `status` = `disabled`,
 - `spi@4a80000/spidev@0` `compatible` = `m5stack,m5io-hub`,
-- strings `m5stack,m5io-hub` and `elida,jd9852` present.
+- strings `m5stack,m5io-hub`, `elida,jd9852` and `m5stack,bq27220-m5`
+  present. The battery node's `m5stack,bq27220-m5` compatible (added by
+  `cardputerq-overlay.dts`) is matched by the M5Stack out-of-tree
+  `m5_bq27xxx_battery_i2c.ko` (with `m5_bq27xxx_battery.ko` as its core) and
+  replaces the built-in `ti,bq27220` binding.
 
 `run.sh` copies the merged file to
 `work/cardputerzeroq-efi/qrb2210-arduino-imola-cardputerzeroq.dtb` before
@@ -306,6 +411,111 @@ and the driver entry is derived from that kernel's stock entry. Bumping
 re-checking the DTB/overlay paths and rebuilding the merged DTB and entry;
 stage 26 fails fast if the stock boot-kernel entry is missing.
 
+## Launcher stage (27-launcher)
+
+Stage `27-launcher` installs the CardputerZero APPLaunch launcher and makes it
+the device UI. The upstream image boots XFCE through LightDM and has no
+launcher; pi-gen solves this by downloading a launcher release `.deb` and
+gluing a Raspberry Pi OOBE around it. This stage keeps the package-install
+model but builds the package from the pinned launcher source and adapts the
+startup path to UNO Q.
+
+**Source and pinning.** `LAUNCHER_REF` pins a full launcher commit and
+`LAUNCHER_VERSION` pins the Debian package version (`0.6.111+cpq.<commit>`;
+the launcher binary is built with the part before `+`).
+The Debian `+` suffix makes the image package newer than the matching
+`launcher-vX.Y.Z` release, so the launcher's in-app updater will not downgrade
+it; the version and ref must be bumped together. With the default configuration
+`build-launcher.sh` fetches the pinned commit and its `SDK`, `AppStore` and
+`Calculator` submodules into `work/launcher-src`, redirects
+`SDK/github_source` to `cache/launcher-github-source` (so the CI `cache/` entry
+keeps the 1.3 GiB SDK BSP and third-party sources between runs), and runs the
+launcher repository's own `scripts/build_cardputerzero_release_local.sh` on
+the x86_64 host. That script cross-compiles `APPLaunch`, `AppStore`,
+`Calculator`, `LaunchWizard` and `ZClaw` with `aarch64-linux-gnu-gcc` and
+packages `applaunch_<version>-<revision>_arm64.deb`; the stage does not
+reimplement the launcher's packaging. The host needs the aarch64 toolchain,
+`libfreetype-dev`, `libpng-dev`, `unzip`, `pkg-config`, `dpkg-deb`, and
+`scons` with `parse`, `requests` and `tqdm` (`LAUNCHER_SCONS` selects the
+scons executable). The SDK's tracked `github_source` files are merged into
+the cache before the symlink is created, so an incomplete cache cannot delete
+tracked SDK files. `build-launcher.sh` also pre-downloads the pinned
+C-Thread-Pool commit (`2b56942...`) used by the launcher CI.
+
+`LAUNCHER_DEB_FILE` or `LAUNCHER_DEB_URL`+`LAUNCHER_SHA256` bypass the source
+build for local testing or for a future release that contains the CardputerQ
+support. The URL path refuses an unverified download. Regardless of source,
+the stage checks `Package: applaunch`, `Architecture: arm64` and
+`Version == LAUNCHER_VERSION` before touching the image; `LAUNCHER_VERSION`
+is required for every acquisition path.
+
+**Installation.** The stage mounts the rootfs with `lib/chroot.sh` and also
+mounts the home image (`HOME_PARTITION`, `disk-sdcard.img3`) at the launcher
+user's real home (`/home/arduino`). The package postinst enables
+`APPLaunch.service` for UID 1000 offline through
+`/home/arduino/.config/systemd/user/default.target.wants`; mounting the home
+partition there makes that link write to `disk-sdcard.img3` instead of the
+shadowed rootfs `/home/arduino` directory. The stage verifies that the image
+maps UID 1000 to `LAUNCHER_USER`, that the rootfs `/etc/fstab` entry for the
+home mountpoint names the same UUID as the home image, and that the home image
+is not the rootfs image; it installs `xdg-user-dirs` if missing (the package
+also lists it in `20-customize/packages.list`), keeps
+`/var/cache/APPLaunch/updates/installed.deb` for the updater's rollback path,
+and repairs the per-user link if the chroot lacked `runuser`.
+
+The package postinst runs CardputerZero's `cardputer-adb migrate`, which can
+touch `/adb_keys` and enable `cardputer-adb-hotplug.service` when `adbd` is
+enabled. UNO Q uses Arduino's ADB stack, so `install-in-chroot.sh` installs an
+EXIT trap that restores `/adb_keys` and removes only the
+`cardputer-adb-hotplug` unit/links (including on a failed `dpkg -i`), and
+leaves `adbd.service` untouched. It records `adbd.service`'s enabled state and
+`/adb_keys` presence before and after, fails if either changed, and appends
+the four `LAUNCHER_ADBD_*`/`LAUNCHER_ADB_KEYS_*` keys to `/etc/buildinfo`.
+A leftover guard directory from an interrupted run is recovered before a new
+backup is made, so a retry never backs up already-mutated state. (The
+launcher's own Settings → ADB toggle still calls the CardputerZero helper;
+that is documented as a hardware caveat, not changed by the image build.)
+
+**Startup and kiosk mode.** `APPLaunch.service` is the package's systemd
+**user** unit (`After/Wants=pipewire-pulse.service`, UID 1000). In kiosk mode
+(`LAUNCHER_KIOSK=yes`, default) the stage:
+
+- creates `/var/lib/systemd/linger/arduino` so the UID 1000 user manager
+  starts at boot without a login;
+- removes any global `/etc/systemd/user` APPLaunch enable link (only UID 1000
+  should run the launcher);
+- disables LightDM, removes the `display-manager.service` link and sets
+  `default.target` to `multi-user.target` so X does not take the DRM device;
+- adds `user@1000.service.d/10-cardputerzeroq.conf` ordering the user manager
+  after `local-fs.target` (home mount) and `cpq-audio-gpio.service` when stage
+  25 installed it;
+- installs `/etc/udev/rules.d/10-cardputerzeroq-backlight.rules` (grant the
+  `video` group write access to the M5IO backlight brightness) and
+  `/etc/tmpfiles.d/applaunch-power.conf` (override the package's `gpio` group
+  lines with UNO Q's `gpiod` group for the status LED and cpufreq paths).
+
+With `LAUNCHER_KIOSK=no` the package and per-user link are installed but
+LightDM/default.target/linger are left alone, so APPLaunch starts only after
+the launcher user logs in. `LaunchWizard` is installed by the package but its
+service is not enabled: it is the Raspberry Pi OOBE (`raspi-config`, `piwiz`,
+`rpi-first-boot-wizard`), and UNO Q keeps Arduino's user/first-boot setup.
+
+The launcher's hardware discovery uses the compiled `cpos` defaults: the SPI
+keyboard node, `/dev/fb_lcd` (the `99-cardputerq-lcd.rules` symlink for
+`msm_dpu` framebuffer, falling back to `/dev/fb0`), the
+`4a80000.spi:spidev@0:backlight` sysfs device and the `m5io-hub-gpio`
+expander. Those exist only under the merged DTB from stages 25/26; the stock
+boot entry does not provide CardputerQ display/input.
+
+**Provenance and reruns.** The stage appends the `LAUNCHER_*` keys to
+`/etc/buildinfo` (keeping the `LAUNCHER_ADB_*` keys from the chroot
+installer), replacing only the keys this stage owns so `--only 27-launcher`
+is idempotent. The home mount is unmounted before `chroot_teardown`; cleanup
+checks that no home/rootfs/bind mount survived and fails the stage if one
+leaked, and failed mounts/packages trigger the EXIT cleanup. The home
+partition is never reformatted and its UUID is not changed. Stage 30 cleans
+only the rootfs; the home partition keeps its content and link.
+
 ## Why not modify the ext4 with libguestfs?
 
 `virt-customize --install` needs to execute guest binaries (apt) inside the
@@ -328,11 +538,19 @@ virt-customize -a work/upstream/*/disk-sdcard.img2 --copy-in ./file:/opt/
   `/var/lib/systemd/random-seed` are removed.
 - `25-cardputerzeroq` removes its `/tmp/cardputerzeroq-build` tree and purges
   its build-only apt packages unless `CPQ_KEEP_BUILD_DEPS=yes`; it also runs
-  `apt-get clean`.
+  `apt-get clean`. The installed modules, `/lib/firmware/bmi270-init-data.fw`,
+  DT overlays, udev rules and audio userspace remain in the rootfs.
 - `26-efi-boot` runs before `30-clean` and modifies the ESP
   (`disk-sdcard.img1`) plus `/usr/local/bin/cardputerzeroq-boot-mode` and
   `/etc/buildinfo` in the rootfs. `30-clean` still cleans only the rootfs and
   checks its UUID; the ESP boot files are left in place.
+- `27-launcher` runs after `26-efi-boot` and modifies the rootfs, the home
+  partition (`disk-sdcard.img3`, for the per-user enable link) and
+  `/etc/buildinfo`. It runs before `30-clean`; stage 30 does not clean the home
+  partition or change its UUID. The host-side launcher source/build state
+  lives in `work/launcher-src`, and its SDK/third-party download cache lives in
+  `cache/launcher-github-source` (both ignored by git; `--clean` keeps
+  `cache/`).
 - `e2fsck -f -y` runs before repacking; `zerofree` is optional.
 - The rootfs keeps at least 10% free space; otherwise the stage warns. Growing
   it requires matching changes to the QDL partition definitions.
@@ -353,14 +571,19 @@ and checks the CardputerZeroQ installation:
 - target kernels: the boot kernel from `work/upstream.env` (or
   `cache/info.json` matching `BOARD` + `UPSTREAM_VERSION`), any installed
   kernel with driver directories, and `CPQ_KVERS` from config or
-  `/etc/buildinfo`; each must have the modules under `extra/m5io/`,
-  `extra/panel-elida-jd9852a.ko`, the audio overrides, matching `vermagic`
-  and `modules.dep` entries; the boot kernel must be covered,
-- DTBOs (and that the Raspberry Pi-only `tca8418_m5stack.dtbo` is absent),
-  udev rules, keymap, UAPI header, audio UCM/WirePlumber files, the GPIO
-  service and its `multi-user.target.wants` symlink, executable
-  `cpq-audio-gpio.sh`, `m5io_hubdev.py`, `m5io_hub_ota.py` and
-  `cardputerzeroq-boot-mode`,
+  `/etc/buildinfo`; each must have the modules under `extra/m5io/`
+  (including `panel-elida-jd9852a.ko`, `m5_bq27xxx_battery*.ko` and the IMU
+  drivers), the audio overrides, matching `vermagic` and `modules.dep`
+  entries; the boot kernel must be covered,
+- `/lib/firmware/bmi270-init-data.fw`, DTBOs (`cardputerq-overlay.dtbo`,
+  `jd9852a.dtbo`) and the absence of the Raspberry Pi-only
+  `tca8418_m5stack.dtbo`, the retired overlay/rule names and the old
+  `extra/panel-elida-jd9852a.ko` path, udev rules
+  (`99-cardputerq-keyboard.rules`, `99-cardputerq-lcd.rules`,
+  `99-cardputer-keyboard.rules`), keymap, UAPI header, audio
+  UCM/WirePlumber files, the GPIO service and its `multi-user.target.wants`
+  symlink, executable `cpq-audio-gpio.sh`, `m5hub_main_probe.py`,
+  `m5io_hubdev.py`, `m5io_hub_ota.py` and `cardputerzeroq-boot-mode`,
 - `PRODUCT`, `UPSTREAM_VERSION`, `CPQ_REPO`, `CPQ_COMMIT`, `CPQ_KVERS`,
   `CPQ_PATCHES`, `CPQ_EFI_DTB`, `CPQ_EFI_ENTRY`, `CPQ_BOOT_TIMEOUT` and
   `CPQ_STOCK_ENTRY` in `/etc/buildinfo`,
@@ -369,10 +592,43 @@ and checks the CardputerZeroQ installation:
 
 Both `verify-driver.sh` and `verify-efi.sh` skip cleanly when `CPQ_ENABLE` is
 not `yes`. `tests/size-report.sh` adds a `## CardputerZeroQ` section listing
-the driver modules under `extra/` and `updates/`, DT overlays, key userspace
-files and `/etc/buildinfo` lines, plus an `## EFI boot` section with
-`loader.conf`, entries, `qrb2210-arduino-imola*` DTBs, merged-DTB `fdtget`
-properties, the boot-mode script and the `CPQ_EFI_*` buildinfo lines.
+the driver modules under `extra/` and `updates/`, `/lib/firmware` firmware,
+DT overlays, udev rules, key userspace files and `/etc/buildinfo` lines, plus
+an `## APPLaunch launcher` section (launcher buildinfo/files and the home
+partition link) and an `## EFI boot` section with `loader.conf`, entries,
+`qrb2210-arduino-imola*` DTBs, merged-DTB `fdtget` properties, the boot-mode
+script and the `CPQ_EFI_*` buildinfo lines.
+
+`tests/verify-launcher.sh` mounts the rootfs and home images read-only (needs
+root) and checks:
+
+- the `applaunch` package is installed/configured at `LAUNCHER_VERSION` with
+  `Architecture: arm64`, and `xdg-user-dirs` is present;
+- `/usr/share/APPLaunch/bin/M5CardputerZero-APPLaunch` and `LaunchWizard` are
+  executable, the `APPLaunch.service` user unit exists with the expected
+  `ExecStart`, and no global `/etc/systemd/user` symlink for APPLaunch.service
+  exists (a stale system-level APPLaunch service/link under `/etc/systemd/system`
+  is also removed by the stage and rejected by verification);
+- the rootfs `/home/<user>` mountpoint directory remains in place and its
+  `/etc/fstab` UUID matches the home image's filesystem UUID;
+- the per-user enable link exists on the home image at
+  `.config/systemd/user/default.target.wants/APPLaunch.service`, points at
+  `/usr/lib/systemd/user/APPLaunch.service` and is owned by UID/GID 1000;
+- kiosk mode: linger for `LAUNCHER_USER` exists, `default.target` points at
+  `multi-user.target`, LightDM is not enabled, and
+  `user@1000.service.d/10-cardputerzeroq.conf` orders the user manager after
+  `local-fs.target` (and `cpq-audio-gpio.service` when installed);
+- the backlight udev rule and `applaunch-power.conf` override exist,
+  `installed.deb` is present, `/var/cache/APPLaunch` is owned by 1000:1000, and
+  CardputerZero's `cardputer-adb-hotplug` unit/links and any CardputerZero
+  `adbd.service.d` drop-in are absent; the recorded `adbd`/`/adb_keys`
+  before/after states match and the live image still reflects them;
+- `/etc/buildinfo` has the `LAUNCHER_*` keys, the version matches the package,
+  `LAUNCHER_USER`/`LAUNCHER_KIOSK` match config, the cached `installed.deb`
+  matches `LAUNCHER_SHA256`, and a source build's `LAUNCHER_COMMIT` equals
+  `LAUNCHER_REF`.
+
+It skips cleanly when `LAUNCHER_ENABLE` is not `yes`.
 
 `tests/verify-efi.sh` mounts the ESP read-only (needs root; accepts an
 optional image path, default `work/upstream/*/disk-sdcard.img1`) and checks:
@@ -387,16 +643,20 @@ optional image path, default `work/upstream/*/disk-sdcard.img1`) and checks:
 - the stock boot-kernel entry exists and has no active `devicetree` line,
 - the merged DTB passes `fdtget` checks (SE0 SPI `okay`, SE0 I2C and
   `encoder@58` `disabled`, `spidev@0` compatible `m5stack,m5io-hub`) and
-  contains `elida,jd9852`,
+  contains `elida,jd9852` and `m5stack,bq27220-m5`,
 - optional `fsck.vfat -n` consistency check.
 
 Real acceptance still needs a board: flash with QDL or
 `arduino-flasher-cli`, then check serial console, network, App Lab and the
 `unoq-product-info` command. Default boot should load the merged DTB and
-probe the CardputerZeroQ hub, keyboard, panel and audio; also verify that the
-stock scheme is selectable (hold a key at boot or
+probe the CardputerZeroQ hub, keyboard, panel, battery and audio; also verify
+that the stock scheme is selectable (hold a key at boot or
 `cardputerzeroq-boot-mode stock`) and that
-`cardputerzeroq-boot-mode driver` restores the default.
+`cardputerzeroq-boot-mode driver` restores the default. With the launcher
+stage enabled, also check the 320x170 APPLaunch UI, keyboard/backlight, audio
+and battery on the CardputerQ panel, that `systemctl is-active APPLaunch`
+(user manager for UID 1000) is running without LightDM, and that Arduino's
+ADB path still works (the image does not change `adbd`).
 
 ## Future work
 
@@ -404,6 +664,10 @@ stock scheme is selectable (hold a key at boot or
 - Sign artifacts (`minisign`/`cosign`) and publish a signed `info.json`.
 - Add a `tests/hardware/` checklist and a LAVA/labgrid job.
 - A `--diff` mode that reports packages/files that differ from upstream.
+- Adapt/decide on LaunchWizard OOBE for UNO Q, port any CardputerZero audio
+  tuning (rtkit/rtl limits/WirePlumber default volume) that hardware testing
+  shows is needed, and consider `fbcon=map:off` in the CPQ boot entry if the
+  kernel console paints over the launcher.
 - If kernel updates are needed, add a stage that regenerates the U-Boot
   `boot.img` and DTB together with the rootfs.
 - MCU firmware (App/IAP/OTA) flashing and the spidev boot mode remain
