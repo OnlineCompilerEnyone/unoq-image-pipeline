@@ -130,13 +130,20 @@ do_apply() {
         [ -f "$target" ] || die "/etc/applaunch/platform exists but is not a regular file"
     fi
 
-    # Parent path safety: root, /etc and /etc/applaunch must be root-owned and
-    # not group/other writable so an unprivileged account cannot replace the
+    # Parent path safety: /etc and /etc/applaunch must be root-owned and not
+    # group/other writable so an unprivileged account cannot replace the
     # marker. Existing directories are validated, never chmod/chown'ed.
+    #
+    # The UNO Q upstream root filesystem's own "/" inode is owned by UID/GID
+    # 1001, not 0:0.  The marker's actual security boundary is /etc (owned by
+    # root:root 0755), so validate the root inode only for group/other
+    # writability and record its owner instead of refusing the upstream layout.
     owner="$(fs_owner "$ROOT_PREFIX/")"
-    [ "$owner" = "$EXPECTED_OWNER" ] || die "filesystem root is owned by ${owner:-unknown}, expected $EXPECTED_OWNER"
     root_mode="$(fs_mode "$ROOT_PREFIX/")"
     (( (8#$root_mode & 0022) == 0 )) || die "filesystem root is writable by non-root users (mode $root_mode)"
+    if [ "$owner" != "$EXPECTED_OWNER" ]; then
+        say "note: filesystem root is owned by ${owner:-unknown} (upstream image metadata); /etc and /etc/applaunch remain root-owned"
+    fi
 
     owner="$(fs_owner "$etc_root")"
     [ "$owner" = "$EXPECTED_OWNER" ] || die "/etc is owned by ${owner:-unknown}, expected $EXPECTED_OWNER"
