@@ -1075,6 +1075,8 @@ LAUNCHER_LIGHTDM_PREMASKED=no
 LAUNCHER_PACKAGE=applaunch
 LAUNCHER_KIOSK=yes
 LAUNCHER_MASK_LIGHTDM=yes
+LAUNCHER_FIRSTBOOT=old-firstboot
+LAUNCHER_KEYBOARD_GUIDE_VERSION=old-keyboard-guide
 EOF
 # Simulate stage 25 rerun: replace only CPQ driver keys, preserve CPQ_EFI_*.
 buildinfo_compose "$B" "$BUILDINFO_CPQ_DRIVER_DROP" \
@@ -1125,16 +1127,24 @@ assert_eq "runtime rerun: ADB_KEYS key appears once" "1" "$(grep -c '^LAUNCHER_A
 assert_eq "runtime rerun: LightDM key appears once" "1" "$(grep -c '^LAUNCHER_LIGHTDM_STATE=' "$B")"
 assert_eq "runtime rerun: updated state recorded" "masked" "$(buildinfo_value "$B" LAUNCHER_LIGHTDM_STATE)"
 assert_eq "runtime rerun: platform recorded" "cardputerq" "$(buildinfo_value "$B" LAUNCHER_PLATFORM)"
+assert_eq "runtime rerun: host firstboot key preserved" "old-firstboot" "$(buildinfo_value "$B" LAUNCHER_FIRSTBOOT)"
+assert_eq "runtime rerun: host keyboard-guide key preserved" "old-keyboard-guide" "$(buildinfo_value "$B" LAUNCHER_KEYBOARD_GUIDE_VERSION)"
 assert_eq "runtime rerun: no duplicate keys" "" "$(buildinfo_duplicate_keys "$B")"
 
 # Simulate run.sh rerun: replace host keys, preserve runtime keys.
 buildinfo_compose "$B" "$BUILDINFO_LAUNCHER_HOST_DROP" \
     "LAUNCHER_PACKAGE=applaunch" \
-    "LAUNCHER_VERSION=0.6.111+cpq.e73c6b8" \
+    "LAUNCHER_VERSION=0.6.112+cpq.2b9281f" \
     "LAUNCHER_KIOSK=yes" \
-    "LAUNCHER_MASK_LIGHTDM=no" >"$B.tmp"
+    "LAUNCHER_MASK_LIGHTDM=no" \
+    "LAUNCHER_FIRSTBOOT=launchwizard" \
+    "LAUNCHER_KEYBOARD_GUIDE_VERSION=1.0.1" >"$B.tmp"
 mv -f "$B.tmp" "$B"
 assert_eq "host rerun: mask key updated" "no" "$(buildinfo_value "$B" LAUNCHER_MASK_LIGHTDM)"
+assert_eq "host rerun: firstboot key updated once" "1" "$(grep -c '^LAUNCHER_FIRSTBOOT=' "$B")"
+assert_eq "host rerun: firstboot updated" "launchwizard" "$(buildinfo_value "$B" LAUNCHER_FIRSTBOOT)"
+assert_eq "host rerun: keyboard-guide key updated once" "1" "$(grep -c '^LAUNCHER_KEYBOARD_GUIDE_VERSION=' "$B")"
+assert_eq "host rerun: keyboard-guide updated" "1.0.1" "$(buildinfo_value "$B" LAUNCHER_KEYBOARD_GUIDE_VERSION)"
 assert_eq "host rerun: runtime LightDM state preserved" "masked" "$(buildinfo_value "$B" LAUNCHER_LIGHTDM_STATE)"
 assert_eq "host rerun: ADB state preserved" "enabled" "$(buildinfo_value "$B" LAUNCHER_ADBD_BEFORE)"
 assert_eq "host rerun: CPQ keys preserved" "new-commit" "$(buildinfo_value "$B" CPQ_COMMIT)"
@@ -1233,6 +1243,62 @@ assert_rc "platform CRLF: apply refuses to overwrite" 1
 assert_contains "platform CRLF: reports unexpected content" "unexpected content; refusing to overwrite"
 run env PLATFORM_TEST_OWNER="$CUR_UID:$CUR_GID" "$PLATFORM_HELPER" verify --root "$R"
 assert_rc "platform CRLF: verify fails" 1
+
+# ===========================================================================
+# LaunchWizard first-boot unit and config invariants
+# ===========================================================================
+
+echo "== LaunchWizard first-boot unit"
+LW_UNIT_SRC="$REPO_ROOT/stages/27-launcher/files/LaunchWizard.service"
+assert_present "LaunchWizard unit fixture exists" "$LW_UNIT_SRC"
+for needle in \
+    "[Unit]" \
+    "Description=LaunchWizard First Boot Setup" \
+    "After=local-fs.target systemd-user-sessions.service cpq-audio-gpio.service user@1000.service" \
+    "Wants=cpq-audio-gpio.service" \
+    "[Service]" \
+    "Type=simple" \
+    "ExecStart=/usr/share/APPLaunch/bin/LaunchWizard" \
+    "WorkingDirectory=/usr/share/APPLaunch" \
+    "Restart=on-failure" \
+    "RestartSec=1" \
+    "StartLimitInterval=0" \
+    "WantedBy=multi-user.target"; do
+    if grep -Fq -- "$needle" "$LW_UNIT_SRC"; then
+        pass "LaunchWizard unit contains: $needle"
+    else
+        fail "LaunchWizard unit missing: $needle"
+    fi
+done
+if grep -Eiq 'plymouth|lightdm|display-manager' "$LW_UNIT_SRC"; then
+    fail "LaunchWizard unit references Plymouth/LightDM/display-manager"
+else
+    pass "LaunchWizard unit has no Plymouth/LightDM/display-manager reference"
+fi
+if [ "$(stat -c '%a' "$LW_UNIT_SRC" 2>/dev/null || true)" = "644" ]; then
+    pass "LaunchWizard unit fixture mode is 0644"
+else
+    fail "LaunchWizard unit fixture mode is $(stat -c '%a' "$LW_UNIT_SRC" 2>/dev/null || echo unknown), expected 644"
+fi
+
+echo "== LaunchWizard config invariants"
+CFG_PROBE="$(bash -c '
+set -euo pipefail
+source "$1"
+[ "$LAUNCHER_USER" = "arduino" ]
+[ "$LAUNCHER_DEFAULT_PASSWORD" = "arduino" ]
+[ "$KEYBOARD_GUIDE_ENABLE" = "yes" ]
+[ -n "$KEYBOARD_GUIDE_VERSION" ]
+[[ "$KEYBOARD_GUIDE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+[ "$KEYBOARD_GUIDE_DEVICE" = "/dev/input/by-path/platform-4a80000.spi-cs-0-platform-4a80000.spi:spidev@0:i2c-event" ]
+case "$KEYBOARD_GUIDE_URL" in
+    *"/v${KEYBOARD_GUIDE_VERSION}/m5cardputerzero-keyboard-guide_${KEYBOARD_GUIDE_VERSION}_m5stack1_arm64.deb") ;;
+    *) exit 1 ;;
+esac
+printf "ok\n"
+' _ "$REPO_ROOT/config/build.conf" 2>&1 || true)"
+assert_eq "config once: LaunchWizard Q account and Keyboard-Guide pin are consistent" \
+    "ok" "$CFG_PROBE"
 
 # ===========================================================================
 # Root path helpers

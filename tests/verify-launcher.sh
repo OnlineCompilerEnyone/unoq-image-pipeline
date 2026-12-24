@@ -23,6 +23,10 @@
 #   - /usr/share/APPLaunch/bin/M5CardputerZero-APPLaunch and LaunchWizard are
 #     executable; the APPLaunch user unit exists; no global or system-level
 #     APPLaunch.service enable link exists
+#   - the upstream 1001:1001 ownership of /, /etc and /usr was normalized:
+#     all three are real directories owned by root:root and are not
+#     group/other writable (fixes systemd-tmpfiles/urm.service unsafe path
+#     transitions)
 #   - the per-user enable link lives on the separate home partition
 #     (/home/<LAUNCHER_USER>/.config/systemd/user/default.target.wants) and is
 #     owned by UID 1000; the home mount root and parent chain are
@@ -50,9 +54,27 @@
 #     Debian's package-managed SysV layout and LightDM autologin configs are
 #     recorded/neutralized, while TTY/serial autologin is rejected;
 #     LAUNCHER_KIOSK=no requires LIGHTDM_STATE=unchanged
-#   - LaunchWizard.service unit/links, LaunchWizard Pi markers, piwiz
-#     autostart, 99-cardputerzero/50-launchwizard LightDM configs and
-#     Raspberry Pi userconfig are absent on UNO Q
+#   - kiosk mode first boot: LaunchWizard.service is a regular root:root 0644
+#     unit under /usr/lib/systemd/system with the Q ordering (After local-fs,
+#     systemd-user-sessions, cpq-audio-gpio and user@1000; Wants cpq-audio-gpio;
+#     ExecStart=/usr/share/APPLaunch/bin/LaunchWizard; WantedBy=multi-user.target;
+#     no Plymouth/LightDM references), is not masked/overridden, and is enabled
+#     in multi-user.target.wants; /var/lib/LaunchWizard is root:root 0700 with
+#     root:root 0600 run-oobe and run-keyboard-guide markers and no stale
+#     rootfs-expansion-attempted/account-migration.state; Keyboard-Guide is
+#     installed at KEYBOARD_GUIDE_VERSION with an executable binary at
+#     /usr/share/APPLaunch/bin/M5CardputerZero-Keyboard-Guide,
+#     /usr/share/Keyboard-Guide/audio and keyboard-guide.desktop whose Exec
+#     carries KEYBOARD_GUIDE_KEYBOARD_DEVICE=<KEYBOARD_GUIDE_DEVICE> for Q
+#   - kiosk mode factory account: arduino (UID 1000) has a real crypt password
+#     matching LAUNCHER_DEFAULT_PASSWORD (arduino), passwd -S reports P,
+#     chage -l does not require a password change, and /etc/shadow aging is not
+#     forced/expired (last-change > 0, never inactive/expired); kiosk=no skips
+#     the LaunchWizard/Keyboard-Guide/account checks and records
+#     LAUNCHER_FIRSTBOOT=none / LAUNCHER_KEYBOARD_GUIDE_VERSION=none
+#   - Raspberry Pi OOBE artifacts (piwiz autostart, 99-cardputerzero/
+#     50-launchwizard LightDM configs, userconfig, userconf-pi) are absent on
+#     UNO Q
 #   - update lock: applaunch is held and applaunch-updater.service (the unit
 #     that touches applaunch) is masked to /dev/null when shipped; stage 27
 #     masks no normal system update units (vendor masks are reported as warnings)
@@ -62,9 +84,10 @@
 #     Arduino's adbd enable state is consistent and /adb_keys (type, owner,
 #     mode, target/content) matches the recorded before/after state
 #   - /etc/buildinfo has no duplicate keys and carries the expected
-#     LAUNCHER_* provenance (including platform, LightDM state/premasked and
-#     the ADB before/after states); cached installed.deb is root:root 0600 in
-#     a root:root 0700 updates/ directory and matches LAUNCHER_SHA256
+#     LAUNCHER_* provenance (including platform, LightDM state/premasked, the
+#     ADB before/after states, LAUNCHER_FIRSTBOOT and
+#     LAUNCHER_KEYBOARD_GUIDE_VERSION); cached installed.deb is root:root 0600
+#     in a root:root 0700 updates/ directory and matches LAUNCHER_SHA256
 #   - /tmp is root:root 1777 with no stage 27 temporary files left behind
 #
 set -euo pipefail
@@ -108,8 +131,11 @@ CACHE_DIR="${CACHE_DIR:-cache}"
 ROOTFS_PARTITION="${ROOTFS_PARTITION:-disk-sdcard.img2}"
 HOME_PARTITION="${HOME_PARTITION:-disk-sdcard.img3}"
 LAUNCHER_USER="${LAUNCHER_USER:-arduino}"
+LAUNCHER_DEFAULT_PASSWORD="${LAUNCHER_DEFAULT_PASSWORD:-}"
 LAUNCHER_KIOSK="${LAUNCHER_KIOSK:-yes}"
 LAUNCHER_MASK_LIGHTDM="${LAUNCHER_MASK_LIGHTDM:-yes}"
+KEYBOARD_GUIDE_ENABLE="${KEYBOARD_GUIDE_ENABLE:-}"
+KEYBOARD_GUIDE_VERSION="${KEYBOARD_GUIDE_VERSION:-}"
 
 HELPERS_DIR="$(pwd)/stages/27-launcher"
 LIGHTDM_HELPER="$HELPERS_DIR/lightdm-state.sh"
@@ -141,6 +167,24 @@ case "$LAUNCHER_MASK_LIGHTDM" in
         exit 1
         ;;
 esac
+if [ "$LAUNCHER_KIOSK" = yes ]; then
+    if [ "$LAUNCHER_USER" != "arduino" ]; then
+        echo "ERROR: CardputerQ LaunchWizard first-boot verification requires LAUNCHER_USER=arduino, got: ${LAUNCHER_USER:-empty}" >&2
+        exit 1
+    fi
+    if [ "$LAUNCHER_DEFAULT_PASSWORD" != "arduino" ]; then
+        echo "ERROR: CardputerQ LaunchWizard first-boot verification requires LAUNCHER_DEFAULT_PASSWORD=arduino (LaunchWizard only treats arduino/arduino as factory state), got: ${LAUNCHER_DEFAULT_PASSWORD:-empty}" >&2
+        exit 1
+    fi
+    if [ "$KEYBOARD_GUIDE_ENABLE" != "yes" ]; then
+        echo "ERROR: CardputerQ LaunchWizard first-boot verification requires KEYBOARD_GUIDE_ENABLE=yes, got: ${KEYBOARD_GUIDE_ENABLE:-empty}" >&2
+        exit 1
+    fi
+    if [ -z "$KEYBOARD_GUIDE_VERSION" ]; then
+        echo "ERROR: KEYBOARD_GUIDE_VERSION is not set" >&2
+        exit 1
+    fi
+fi
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "must run as root (loop mount): sudo $0 [ROOTFS_IMAGE]" >&2
@@ -250,6 +294,33 @@ check_managed_file() {
     fi
 }
 
+# check_top_level_dir REL: a real root:root top-level directory that is not
+# group/other writable. Stage 27 normalizes the upstream 1001:1001 ownership of
+# /, /etc and /usr so systemd-tmpfiles/urm.service do not abort with
+# "Detected unsafe path transition".
+check_top_level_dir() {
+    local rel="$1" path="$MNT/$1" owner mode
+    if [ "$rel" = "/" ]; then
+        path="$MNT/"
+    fi
+    if [ -L "$path" ] || [ ! -d "$path" ]; then
+        fail "top-level path is missing or not a real directory: $rel"
+        return
+    fi
+    owner="$(stat -c '%u:%g' "$path" 2>/dev/null || true)"
+    mode="$(stat -c '%a' "$path" 2>/dev/null || true)"
+    if [ "$owner" = "0:0" ]; then
+        ok "$rel owned by root:root"
+    else
+        fail "$rel owner is ${owner:-unknown}, expected 0:0 (top-level ownership normalization)"
+    fi
+    if [[ "$mode" =~ ^[0-7]+$ ]] && (( (8#$mode & 0022) == 0 )); then
+        ok "$rel mode $mode is not group/other writable"
+    else
+        fail "$rel mode ${mode:-unknown} is group/other writable"
+    fi
+}
+
 # run_helper_verify HELPER ARGS...: run a stage 27 read-only verifier and
 # fold its TSV output (`ok|fail|warn<TAB>message`) into the check counters.
 run_helper_verify() {
@@ -298,6 +369,13 @@ if ! mount -o loop,ro "$HOME_IMAGE" "$HOME_MNT"; then
     echo "failed to mount $HOME_IMAGE on $HOME_MNT" >&2
     exit 1
 fi
+
+# --- Top-level ownership ----------------------------------------------------
+
+echo "==> top-level ownership"
+for top in / /etc /usr; do
+    check_top_level_dir "$top"
+done
 
 # --- Package ----------------------------------------------------------------
 
@@ -682,19 +760,297 @@ run_helper_verify "$LIGHTDM_HELPER" \
     --root "$MNT" --kiosk "$LAUNCHER_KIOSK" --mask "$LAUNCHER_MASK_LIGHTDM" \
     --state "$LIGHTDM_STATE_VAL" --premasked "$LIGHTDM_PREMASKED_VAL"
 
-# --- No LaunchWizard / Raspberry Pi OOBE markers ----------------------------
+# --- LaunchWizard first-boot flow (CardputerQ) ------------------------------
 
-echo "==> no LaunchWizard or Raspberry Pi OOBE markers"
-lw_entries="$(find "$MNT/etc/systemd/system" "$MNT/usr/lib/systemd/system" \
-    "$MNT/lib/systemd/system" -maxdepth 2 -name 'LaunchWizard.service' -print 2>/dev/null || true)"
-if [ -z "$lw_entries" ]; then
-    ok "no LaunchWizard.service unit or enable link"
+echo "==> LaunchWizard first-boot flow"
+LW_WANTS_REL="etc/systemd/system/multi-user.target.wants/LaunchWizard.service"
+if [ "$LAUNCHER_KIOSK" = yes ]; then
+    LW_UNIT_REL="usr/lib/systemd/system/LaunchWizard.service"
+    check_managed_file "$LW_UNIT_REL" "644"
+    if [ -f "$MNT/$LW_UNIT_REL" ] && [ ! -L "$MNT/$LW_UNIT_REL" ]; then
+        for needle in \
+            "[Unit]" \
+            "Description=LaunchWizard First Boot Setup" \
+            "After=local-fs.target systemd-user-sessions.service cpq-audio-gpio.service user@1000.service" \
+            "Wants=cpq-audio-gpio.service" \
+            "[Service]" \
+            "Type=simple" \
+            "ExecStart=/usr/share/APPLaunch/bin/LaunchWizard" \
+            "WorkingDirectory=/usr/share/APPLaunch" \
+            "Restart=on-failure" \
+            "RestartSec=1" \
+            "StartLimitInterval=0" \
+            "WantedBy=multi-user.target"; do
+            check_contains "$LW_UNIT_REL" "$needle"
+        done
+        if grep -Eiq 'plymouth|lightdm|display-manager' "$MNT/$LW_UNIT_REL"; then
+            fail "LaunchWizard.service references Plymouth/LightDM (not present on UNO Q)"
+        else
+            ok "LaunchWizard.service has no Plymouth/LightDM/display-manager reference"
+        fi
+    fi
+    if [ -e "$MNT/etc/systemd/system/LaunchWizard.service" ] ||
+        [ -L "$MNT/etc/systemd/system/LaunchWizard.service" ]; then
+        fail "unexpected /etc/systemd/system/LaunchWizard.service override or mask"
+    else
+        ok "LaunchWizard.service is not masked or overridden in /etc/systemd/system"
+    fi
+    lw_unexpected="$(find "$MNT/etc/systemd/system" "$MNT/run/systemd/system" \
+        "$MNT/usr/local/lib/systemd/system" -mindepth 1 -maxdepth 2 \
+        -name 'LaunchWizard.service' -print 2>/dev/null |
+        while IFS= read -r p; do
+            case "$p" in
+                "$MNT/etc/systemd/system/LaunchWizard.service") ;;
+                "$MNT/etc/systemd/system/multi-user.target.wants/LaunchWizard.service") ;;
+                *) printf '%s\n' "${p#"$MNT"}" ;;
+            esac
+        done || true)"
+    if [ -z "$lw_unexpected" ]; then
+        ok "no unexpected LaunchWizard.service overrides or links"
+    else
+        fail "unexpected LaunchWizard.service override/link: $lw_unexpected"
+    fi
+    if [ ! -L "$MNT/lib" ] &&
+        { [ -e "$MNT/lib/systemd/system/LaunchWizard.service" ] ||
+            [ -L "$MNT/lib/systemd/system/LaunchWizard.service" ]; }; then
+        fail "duplicate LaunchWizard.service under /lib/systemd/system"
+    else
+        ok "no duplicate LaunchWizard.service under /lib/systemd/system"
+    fi
+    if [ -L "$MNT/$LW_WANTS_REL" ]; then
+        lw_target="$(readlink "$MNT/$LW_WANTS_REL")"
+        lw_resolved="$(root_lexical_target \
+            /etc/systemd/system/multi-user.target.wants/LaunchWizard.service \
+            "$lw_target" 2>/dev/null || true)"
+        if [ "$lw_target" = "/usr/lib/systemd/system/LaunchWizard.service" ] ||
+            [ "$lw_resolved" = "/usr/lib/systemd/system/LaunchWizard.service" ]; then
+            ok "/$LW_WANTS_REL -> $lw_target"
+        else
+            fail "/$LW_WANTS_REL points to $lw_target, expected /usr/lib/systemd/system/LaunchWizard.service"
+        fi
+    else
+        fail "missing LaunchWizard.service enable symlink: /$LW_WANTS_REL"
+    fi
+
+    if [ -d "$MNT/var/lib/LaunchWizard" ] && [ ! -L "$MNT/var/lib/LaunchWizard" ]; then
+        lw_dir_meta="$(stat -c '%u:%g %a' "$MNT/var/lib/LaunchWizard" 2>/dev/null || true)"
+        if [ "$lw_dir_meta" = "0:0 700" ]; then
+            ok "/var/lib/LaunchWizard is root:root 0700"
+        else
+            fail "/var/lib/LaunchWizard is ${lw_dir_meta:-unknown}, expected 0:0 700"
+        fi
+    else
+        fail "missing directory: /var/lib/LaunchWizard"
+    fi
+    for marker in run-oobe run-keyboard-guide; do
+        rel="var/lib/LaunchWizard/$marker"
+        path="$MNT/$rel"
+        if [ -L "$path" ]; then
+            fail "LaunchWizard marker is a symlink: /$rel"
+        elif [ -f "$path" ]; then
+            meta="$(stat -c '%u:%g %a' "$path" 2>/dev/null || true)"
+            if [ "$meta" = "0:0 600" ]; then
+                ok "/$rel is root:root 0600"
+            else
+                fail "/$rel is ${meta:-unknown}, expected 0:0 600"
+            fi
+        else
+            fail "missing regular LaunchWizard marker: /$rel"
+        fi
+    done
+    check_absent_rel "var/lib/LaunchWizard/rootfs-expansion-attempted" \
+        "stale rootfs expansion journal"
+    check_absent_rel "var/lib/LaunchWizard/account-migration.state" \
+        "stale account migration journal"
+
+    echo "==> Keyboard-Guide"
+    KG_STANZA=""
+    if [ -f "$STATUS_FILE" ]; then
+        KG_STANZA="$(awk 'BEGIN { RS = "" } index($0, "Package: m5cardputerzero-keyboard-guide\n") == 1 { print; exit }' "$STATUS_FILE")"
+    fi
+    if [ -n "$KG_STANZA" ]; then
+        ok "dpkg: package m5cardputerzero-keyboard-guide present"
+    else
+        fail "dpkg: package m5cardputerzero-keyboard-guide not installed"
+    fi
+    KG_VERSION_INSTALLED="$(printf '%s\n' "$KG_STANZA" | awk '$1 == "Version:" { print $2; exit }')"
+    KG_PKG_STATUS="$(printf '%s\n' "$KG_STANZA" | awk '/^Status: / { sub(/^Status: /, ""); print; exit }')"
+    if [ "$KG_VERSION_INSTALLED" = "$KEYBOARD_GUIDE_VERSION" ]; then
+        ok "Keyboard-Guide version matches KEYBOARD_GUIDE_VERSION ($KEYBOARD_GUIDE_VERSION)"
+    else
+        fail "Keyboard-Guide version ${KG_VERSION_INSTALLED:-missing} != KEYBOARD_GUIDE_VERSION $KEYBOARD_GUIDE_VERSION"
+    fi
+    if [ "$KG_PKG_STATUS" = "install ok installed" ]; then
+        ok "Keyboard-Guide package Status: install ok installed"
+    else
+        fail "Keyboard-Guide package Status is '${KG_PKG_STATUS:-missing}', expected 'install ok installed'"
+    fi
+    check_exec "usr/share/APPLaunch/bin/M5CardputerZero-Keyboard-Guide"
+    if [ -d "$MNT/usr/share/Keyboard-Guide/audio" ] && [ ! -L "$MNT/usr/share/Keyboard-Guide/audio" ]; then
+        ok "/usr/share/Keyboard-Guide/audio"
+    else
+        fail "missing directory: /usr/share/Keyboard-Guide/audio"
+    fi
+    check_file "usr/share/APPLaunch/applications/keyboard-guide.desktop"
+    check_contains "usr/share/APPLaunch/applications/keyboard-guide.desktop" \
+        "Exec=/usr/bin/env KEYBOARD_GUIDE_KEYBOARD_DEVICE=$KEYBOARD_GUIDE_DEVICE /usr/share/APPLaunch/bin/M5CardputerZero-Keyboard-Guide"
 else
-    fail "LaunchWizard.service present on UNO Q: $lw_entries"
+    note "LAUNCHER_KIOSK=no: skipping LaunchWizard first-boot flow and Keyboard-Guide checks"
+    check_absent_rel "$LW_WANTS_REL" "kiosk=no does not enable LaunchWizard.service"
+    check_absent_rel "var/lib/LaunchWizard/run-oobe" "kiosk=no does not arm LaunchWizard OOBE"
+    check_absent_rel "var/lib/LaunchWizard/run-keyboard-guide" "kiosk=no does not arm Keyboard-Guide"
 fi
+
+# --- Q factory account (kiosk mode) -----------------------------------------
+
+echo "==> Q factory account"
+if [ "$LAUNCHER_KIOSK" = yes ]; then
+    ACCT_PASSWD="$(awk -F: -v u="$LAUNCHER_USER" '$1 == u { print; exit }' "$MNT/etc/passwd" 2>/dev/null || true)"
+    if [ -n "$ACCT_PASSWD" ]; then
+        ACCT_UID=""
+        ACCT_HOME=""
+        ACCT_SHELL=""
+        IFS=: read -r _ _ ACCT_UID _ _ ACCT_HOME ACCT_SHELL <<<"$ACCT_PASSWD" || true
+        if [ "$ACCT_UID" = "1000" ]; then
+            ok "$LAUNCHER_USER exists with UID 1000 (home $ACCT_HOME)"
+        else
+            fail "$LAUNCHER_USER has UID ${ACCT_UID:-missing}, expected 1000"
+        fi
+    else
+        fail "account missing from /etc/passwd: $LAUNCHER_USER"
+    fi
+
+    SHADOW_FILE="$MNT/etc/shadow"
+    S_HASH=""
+    S_LAST=""
+    S_MIN=""
+    S_MAX=""
+    S_WARN=""
+    S_INACT=""
+    S_EXPIRE=""
+    if [ -f "$SHADOW_FILE" ] && [ ! -L "$SHADOW_FILE" ]; then
+        SHADOW_ENTRY="$(awk -F: -v u="$LAUNCHER_USER" '$1 == u { print; exit }' "$SHADOW_FILE" 2>/dev/null || true)"
+        if [ -n "$SHADOW_ENTRY" ]; then
+            IFS=: read -r _ S_HASH S_LAST S_MIN S_MAX S_WARN S_INACT S_EXPIRE <<<"$SHADOW_ENTRY" || true
+            case "$S_HASH" in
+                '$'*) ok "$LAUNCHER_USER shadow entry has a real crypt password hash" ;;
+                *) fail "$LAUNCHER_USER shadow entry has no usable password hash (locked/empty)" ;;
+            esac
+            case "$S_LAST" in
+                '' | *[!0-9]*)
+                    fail "$LAUNCHER_USER shadow last-change field is not numeric: '${S_LAST:-empty}'"
+                    ;;
+                *)
+                    if [ "$S_LAST" -gt 0 ]; then
+                        ok "$LAUNCHER_USER password last-change day is $S_LAST (not 0/must-change)"
+                    else
+                        fail "$LAUNCHER_USER password last-change day is $S_LAST; expected > 0 (no forced change)"
+                    fi
+                    ;;
+            esac
+            case "$S_MAX" in
+                '' | *[!0-9]*)
+                    fail "$LAUNCHER_USER shadow max-days field is not numeric: '${S_MAX:-empty}'"
+                    ;;
+                *)
+                    if [ "$S_MAX" -gt 0 ]; then
+                        ok "$LAUNCHER_USER password max-days is $S_MAX (no forced expiry)"
+                    else
+                        fail "$LAUNCHER_USER password max-days is $S_MAX; expected a positive value"
+                    fi
+                    ;;
+            esac
+            case "$S_INACT" in
+                '' | -1) ok "$LAUNCHER_USER shadow inactive field is unset (never)" ;;
+                *) fail "$LAUNCHER_USER shadow inactive field is '$S_INACT', expected empty or -1" ;;
+            esac
+            case "$S_EXPIRE" in
+                '' | -1) ok "$LAUNCHER_USER account expiry field is unset (never)" ;;
+                *) fail "$LAUNCHER_USER account expiry field is '$S_EXPIRE', expected empty or -1" ;;
+            esac
+
+            HASH_TOOL=""
+            if command -v openssl >/dev/null 2>&1; then
+                HASH_TOOL="openssl"
+            elif command -v perl >/dev/null 2>&1; then
+                HASH_TOOL="perl"
+            fi
+            case "$S_HASH" in
+                '$6$rounds='*)
+                    note "$LAUNCHER_USER shadow hash uses SHA-512 crypt with an explicit rounds prefix; password value not recomputed on the host (shadow state is valid; LaunchWizard tests cover arduino/arduino)"
+                    ;;
+                '$6$'*'$'*)
+                    HASH_SALT="${S_HASH#\$6\$}"
+                    HASH_SALT="${HASH_SALT%%\$*}"
+                    COMPUTED_HASH=""
+                    if [ "$HASH_TOOL" = "openssl" ]; then
+                        COMPUTED_HASH="$(openssl passwd -6 -salt "$HASH_SALT" \
+                            "$LAUNCHER_DEFAULT_PASSWORD" 2>/dev/null || true)"
+                    elif [ "$HASH_TOOL" = "perl" ]; then
+                        COMPUTED_HASH="$(perl -e 'my ($p, $s) = @ARGV; print crypt($p, "\$6\$" . $s), "\n"' \
+                            "$LAUNCHER_DEFAULT_PASSWORD" "$HASH_SALT" 2>/dev/null || true)"
+                    fi
+                    if [ -z "$HASH_TOOL" ]; then
+                        warn "neither openssl nor perl available; cannot recompute SHA-512 crypt hash (shadow state is valid; LaunchWizard tests cover arduino/arduino)"
+                    elif [ "$COMPUTED_HASH" = "$S_HASH" ]; then
+                        ok "$LAUNCHER_USER password hash matches LAUNCHER_DEFAULT_PASSWORD (SHA-512 crypt)"
+                    else
+                        fail "$LAUNCHER_USER password hash does not match LAUNCHER_DEFAULT_PASSWORD"
+                    fi
+                    ;;
+                *)
+                    note "$LAUNCHER_USER shadow hash is not SHA-512 crypt; password value not recomputed on the host (shadow state is valid; LaunchWizard tests cover arduino/arduino)"
+                    ;;
+            esac
+        else
+            fail "no /etc/shadow entry for $LAUNCHER_USER"
+        fi
+    else
+        fail "missing regular file: /etc/shadow"
+    fi
+
+    if command -v passwd >/dev/null 2>&1; then
+        PS_NAME=""
+        PS_STATE=""
+        if PASSWD_STATUS_OUT="$(LC_ALL=C passwd -R "$MNT" -S "$LAUNCHER_USER" 2>&1)"; then
+            read -r PS_NAME PS_STATE _ <<<"$PASSWD_STATUS_OUT" || true
+            if [ "$PS_NAME" = "$LAUNCHER_USER" ] && [ "$PS_STATE" = "P" ]; then
+                ok "passwd -R -S reports $LAUNCHER_USER P (usable password)"
+            else
+                fail "passwd -R -S reports '${PASSWD_STATUS_OUT:-empty}', expected '$LAUNCHER_USER P ...'"
+            fi
+        else
+            fail "passwd -R $MNT -S $LAUNCHER_USER failed: $PASSWD_STATUS_OUT"
+        fi
+    else
+        fail "passwd command not found on the host (needed for -R account verification)"
+    fi
+    if command -v chage >/dev/null 2>&1; then
+        if CHAGE_OUT="$(LC_ALL=C chage -R "$MNT" -l "$LAUNCHER_USER" 2>&1)"; then
+            if grep -Eiq 'must be changed' <<<"$CHAGE_OUT"; then
+                fail "chage -R -l reports password must be changed for $LAUNCHER_USER: $CHAGE_OUT"
+            else
+                ok "chage -R -l: $LAUNCHER_USER password does not have to be changed"
+            fi
+            if grep -Eiq '^Last password change[[:space:]]*:[[:space:]]*(never)?[[:space:]]*$' <<<"$CHAGE_OUT"; then
+                fail "chage -R -l does not show a last password change date: $CHAGE_OUT"
+            else
+                ok "chage -R -l shows a last password change date"
+            fi
+        else
+            fail "chage -R $MNT -l $LAUNCHER_USER failed: $CHAGE_OUT"
+        fi
+    else
+        fail "chage command not found on the host (needed for -R account verification)"
+    fi
+else
+    note "LAUNCHER_KIOSK=no: skipping Q factory account state checks"
+fi
+
+# --- Raspberry Pi OOBE artifacts (must stay absent) -------------------------
+
+echo "==> no Raspberry Pi OOBE artifacts"
 for rel in \
-    var/lib/LaunchWizard/run-oobe \
-    var/lib/LaunchWizard/run-keyboard-guide \
     var/lib/applaunch/run-oobe \
     etc/xdg/autostart/piwiz.desktop \
     etc/lightdm/lightdm.conf.d/99-cardputerzero-firstboot.conf \
@@ -995,7 +1351,7 @@ fi
 for key in LAUNCHER_PACKAGE LAUNCHER_VERSION LAUNCHER_SHA256 LAUNCHER_SOURCE \
     LAUNCHER_REPO LAUNCHER_COMMIT LAUNCHER_USER LAUNCHER_KIOSK \
     LAUNCHER_MASK_LIGHTDM LAUNCHER_LIGHTDM_STATE LAUNCHER_LIGHTDM_PREMASKED \
-    LAUNCHER_PLATFORM \
+    LAUNCHER_PLATFORM LAUNCHER_FIRSTBOOT LAUNCHER_KEYBOARD_GUIDE_VERSION \
     LAUNCHER_ADBD_BEFORE LAUNCHER_ADBD_AFTER \
     LAUNCHER_ADB_KEYS_BEFORE LAUNCHER_ADB_KEYS_AFTER; do
     val="$(buildinfo_val "$key")"
@@ -1029,6 +1385,23 @@ if [ "$(buildinfo_val LAUNCHER_PLATFORM)" = "cardputerq" ]; then
     ok "buildinfo LAUNCHER_PLATFORM=cardputerq"
 else
     fail "buildinfo LAUNCHER_PLATFORM is not cardputerq"
+fi
+if [ "$LAUNCHER_KIOSK" = yes ]; then
+    EXPECTED_FIRSTBOOT="launchwizard"
+    EXPECTED_KBD_GUIDE_VERSION="$KEYBOARD_GUIDE_VERSION"
+else
+    EXPECTED_FIRSTBOOT="none"
+    EXPECTED_KBD_GUIDE_VERSION="none"
+fi
+if [ "$(buildinfo_val LAUNCHER_FIRSTBOOT)" = "$EXPECTED_FIRSTBOOT" ]; then
+    ok "buildinfo LAUNCHER_FIRSTBOOT matches $EXPECTED_FIRSTBOOT"
+else
+    fail "buildinfo LAUNCHER_FIRSTBOOT is '$(buildinfo_val LAUNCHER_FIRSTBOOT)', expected '$EXPECTED_FIRSTBOOT'"
+fi
+if [ "$(buildinfo_val LAUNCHER_KEYBOARD_GUIDE_VERSION)" = "$EXPECTED_KBD_GUIDE_VERSION" ]; then
+    ok "buildinfo LAUNCHER_KEYBOARD_GUIDE_VERSION matches $EXPECTED_KBD_GUIDE_VERSION"
+else
+    fail "buildinfo LAUNCHER_KEYBOARD_GUIDE_VERSION is '$(buildinfo_val LAUNCHER_KEYBOARD_GUIDE_VERSION)', expected '$EXPECTED_KBD_GUIDE_VERSION'"
 fi
 case "$LIGHTDM_STATE_VAL" in
     disabled | masked | absent | unchanged) ok "LIGHTDM_STATE value is valid: $LIGHTDM_STATE_VAL" ;;

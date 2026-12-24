@@ -4,8 +4,15 @@
 #
 # Installs the APPLaunch .deb, preserves Arduino's ADB configuration, writes
 # the CardputerQ platform marker before dpkg so the package skips Raspberry Pi
-# migration logic, and configures the persistent Q runtime:
+# migration logic, normalizes the upstream 1001:1001 ownership of /, /etc and
+# /usr to root:root (systemd-tmpfiles/urm.service reject the unsafe path
+# transition), and configures the persistent Q runtime:
 #   - user/group access for Wi-Fi, rfkill, audio/video/input and gpiod,
+#   - kiosk mode only: LaunchWizard first boot (keyboard guide -> account/
+#     password setup -> APPLaunch handoff): the pinned Keyboard-Guide deb,
+#     /usr/lib/systemd/system/LaunchWizard.service with its multi-user.target
+#     wants link and /var/lib/LaunchWizard markers, and the arduino/arduino
+#     factory credentials LaunchWizard's Q factory detection expects,
 #   - LightDM disable + optional persistent mask, multi-user.target and linger,
 #   - per-user APPLaunch.service enable link on the mounted home partition,
 #   - cpq-audio-gpio.service TimeoutStartSec drop-in and user@1000 ordering,
@@ -15,10 +22,17 @@
 # Environment (set by run.sh):
 #   LAUNCHER_PACKAGE      path of the .deb inside the chroot staging dir
 #   LAUNCHER_HELPERS_DIR  private staging dir with helper scripts and files/
-#   LAUNCHER_USER         launcher user (UID 1000)
+#   LAUNCHER_USER         launcher user (UID 1000); kiosk mode requires arduino
 #   LAUNCHER_UID          expected UID (1000)
+#   LAUNCHER_DEFAULT_PASSWORD kiosk mode requires arduino (factory password)
 #   LAUNCHER_KIOSK        "yes" to take over the display, "no" to keep LightDM
 #   LAUNCHER_MASK_LIGHTDM "yes"/"no", effective only with LAUNCHER_KIOSK=yes
+#   KEYBOARD_GUIDE_ENABLE "yes" required in kiosk mode (no skips the deb)
+#   KEYBOARD_GUIDE_PACKAGE staged keyboard-guide.deb inside the chroot
+#   KEYBOARD_GUIDE_VERSION expected package version / buildinfo value
+#   KEYBOARD_GUIDE_SHA256  expected sha256 of the staged package
+#   KEYBOARD_GUIDE_DEVICE  Q TCA8418 by-path passed to Keyboard-Guide via
+#                          KEYBOARD_GUIDE_KEYBOARD_DEVICE (LaunchWizard + desktop)
 #
 set -euo pipefail
 
@@ -33,9 +47,19 @@ LAUNCHER_PACKAGE="${LAUNCHER_PACKAGE:-}"
 LAUNCHER_HELPERS_DIR="${LAUNCHER_HELPERS_DIR:-}"
 LAUNCHER_USER="${LAUNCHER_USER:-arduino}"
 LAUNCHER_UID="${LAUNCHER_UID:-1000}"
+LAUNCHER_DEFAULT_PASSWORD="${LAUNCHER_DEFAULT_PASSWORD:-}"
 LAUNCHER_KIOSK="${LAUNCHER_KIOSK:-yes}"
 LAUNCHER_MASK_LIGHTDM="${LAUNCHER_MASK_LIGHTDM:-yes}"
+KEYBOARD_GUIDE_ENABLE="${KEYBOARD_GUIDE_ENABLE:-}"
+KEYBOARD_GUIDE_PACKAGE="${KEYBOARD_GUIDE_PACKAGE:-}"
+KEYBOARD_GUIDE_VERSION="${KEYBOARD_GUIDE_VERSION:-}"
+KEYBOARD_GUIDE_SHA256="${KEYBOARD_GUIDE_SHA256:-}"
+KEYBOARD_GUIDE_DEVICE="${KEYBOARD_GUIDE_DEVICE:-}"
+KEYBOARD_GUIDE_PKG_NAME="m5cardputerzero-keyboard-guide"
 SERVICE_FILE="/usr/lib/systemd/user/APPLaunch.service"
+LW_STATE_DIR="/var/lib/LaunchWizard"
+LW_UNIT="/usr/lib/systemd/system/LaunchWizard.service"
+LW_WANTS_LINK="/etc/systemd/system/multi-user.target.wants/LaunchWizard.service"
 
 [ -n "$LAUNCHER_PACKAGE" ] && [ -f "$LAUNCHER_PACKAGE" ] ||
     fail "launcher package not found: $LAUNCHER_PACKAGE"
@@ -47,6 +71,26 @@ case "$LAUNCHER_MASK_LIGHTDM" in
     yes | no) ;;
     *) fail "LAUNCHER_MASK_LIGHTDM must be yes or no, got: $LAUNCHER_MASK_LIGHTDM" ;;
 esac
+case "$KEYBOARD_GUIDE_ENABLE" in
+    yes | no) ;;
+    *) fail "KEYBOARD_GUIDE_ENABLE must be yes or no, got: $KEYBOARD_GUIDE_ENABLE" ;;
+esac
+if [ "$LAUNCHER_KIOSK" = yes ]; then
+    [ "$LAUNCHER_USER" = "arduino" ] ||
+        fail "CardputerQ LaunchWizard first-boot flow requires LAUNCHER_USER=arduino, got: $LAUNCHER_USER"
+    [ "$LAUNCHER_DEFAULT_PASSWORD" = "arduino" ] ||
+        fail "CardputerQ LaunchWizard first-boot flow requires LAUNCHER_DEFAULT_PASSWORD=arduino, got: ${LAUNCHER_DEFAULT_PASSWORD:-empty}"
+    [ "$KEYBOARD_GUIDE_ENABLE" = "yes" ] ||
+        fail "CardputerQ LaunchWizard first-boot flow requires KEYBOARD_GUIDE_ENABLE=yes, got: $KEYBOARD_GUIDE_ENABLE"
+    [ -n "$KEYBOARD_GUIDE_VERSION" ] || fail "KEYBOARD_GUIDE_VERSION is not set"
+    [ -n "$KEYBOARD_GUIDE_PACKAGE" ] || fail "keyboard-guide package not staged"
+    [ -f "$KEYBOARD_GUIDE_PACKAGE" ] ||
+        fail "keyboard-guide package not found: $KEYBOARD_GUIDE_PACKAGE"
+    [[ "$KEYBOARD_GUIDE_SHA256" =~ ^[0-9a-fA-F]{64}$ ]] ||
+        fail "KEYBOARD_GUIDE_SHA256 must be a 64-character hex digest"
+    [[ "$KEYBOARD_GUIDE_DEVICE" =~ ^/dev/input/[A-Za-z0-9._:@+/-]+$ ]] ||
+        fail "KEYBOARD_GUIDE_DEVICE must be an absolute /dev/input path, got: ${KEYBOARD_GUIDE_DEVICE:-empty}"
+fi
 [ -n "$LAUNCHER_HELPERS_DIR" ] && [ -d "$LAUNCHER_HELPERS_DIR" ] ||
     fail "LAUNCHER_HELPERS_DIR not found: ${LAUNCHER_HELPERS_DIR:-empty}"
 HELPERS="$LAUNCHER_HELPERS_DIR"
@@ -60,7 +104,8 @@ for rel in \
     files/49-cpq-network.rules \
     files/99-cardputerq-rfkill.rules \
     files/applaunch-power.conf \
-    files/40-cpq-timeout.conf; do
+    files/40-cpq-timeout.conf \
+    files/LaunchWizard.service; do
     [ -f "$HELPERS/$rel" ] || fail "missing staged helper/file: $HELPERS/$rel"
 done
 
@@ -70,9 +115,31 @@ source "$HELPERS/buildinfo.sh"
 source "$HELPERS/rootpath.sh"
 
 for cmd in getent groupadd usermod id install dpkg dpkg-deb dpkg-query apt-mark \
-    systemctl sha256sum stat readlink find awk sed grep tr cut cp rm mv mktemp; do
+    systemctl sha256sum stat readlink find awk sed grep tr cut cp rm mv mktemp \
+    chown chmod chpasswd chage passwd; do
     command -v "$cmd" >/dev/null 2>&1 || fail "required command not found: $cmd"
 done
+
+# --- Top-level ownership normalization --------------------------------------
+
+# The upstream UNO Q rootfs ships /, /etc and /usr owned by 1001:1001. systemd
+# then refuses to start systemd-tmpfiles and urm.service with
+# "Detected unsafe path transition / (owned by 1001) -> /run (owned by root)".
+# Normalize only these three directory inodes to root:root; chown preserves
+# their modes. /home and user data are deliberately not touched.
+for top in / /etc /usr; do
+    [ -d "$top" ] && [ ! -L "$top" ] ||
+        fail "expected a real directory for ownership normalization: $top"
+    before_owner="$(stat -c '%u:%g' -- "$top" 2>/dev/null || true)"
+    say "Normalizing ownership of $top: ${before_owner:-unknown} -> 0:0 (upstream 1001 layout breaks systemd-tmpfiles/urm.service)"
+done
+chown 0:0 -- / /etc /usr || fail "failed to chown / /etc /usr to 0:0"
+for top in / /etc /usr; do
+    owner="$(stat -c '%u:%g' -- "$top" 2>/dev/null || true)"
+    [ "$owner" = "0:0" ] ||
+        fail "$top is owned by ${owner:-unknown} after normalization, expected 0:0"
+done
+say "Top-level ownership normalized: / /etc /usr are root:root"
 
 USER_LINE="$(getent passwd "$LAUNCHER_USER" || true)"
 [ -n "$USER_LINE" ] || fail "launcher user not found in passwd: $LAUNCHER_USER"
@@ -275,6 +342,11 @@ chmod 0700 "$WORK_DIR" || fail "failed to secure private work directory"
 say "Writing CardputerQ platform marker before package installation"
 "$HELPERS/platform-marker.sh" apply --root / ||
     fail "failed to write /etc/applaunch/platform"
+if ! "$HELPERS/platform-marker.sh" verify --root / >"$WORK_DIR/platform-verify.txt"; then
+    cat "$WORK_DIR/platform-verify.txt" >&2 || true
+    fail "platform marker verification failed after top-level ownership normalization"
+fi
+say "Platform marker verified (root-owned parent paths)"
 
 # The shared postinst prefers /etc/tmpfiles.d/applaunch-power.conf over its
 # gpio-group /usr/lib copy and applies it immediately. Install the UNO Q gpiod
@@ -417,6 +489,97 @@ elif [ "$updater_vendor" -eq 1 ]; then
     say "masked $UPDATER_UNIT (the Q first release does not support applaunch OTA)"
 else
     say "$UPDATER_UNIT is not shipped; no updater mask needed"
+fi
+
+# --- Keyboard-Guide (Q first boot) ------------------------------------------
+
+# LaunchWizard's Q keyboard-guide marker expects the guide binary at
+# /usr/share/APPLaunch/bin/M5CardputerZero-Keyboard-Guide and audio under
+# /usr/share/Keyboard-Guide/audio. Use the pinned release deb instead of
+# building from source; it adds keyboard-guide.desktop and must not overwrite
+# any applaunch-owned file.
+if [ "$LAUNCHER_KIOSK" = yes ]; then
+    say "Installing Keyboard-Guide $KEYBOARD_GUIDE_VERSION"
+    expected_kbd_sha="$(printf '%s' "$KEYBOARD_GUIDE_SHA256" | tr '[:upper:]' '[:lower:]')"
+    [[ "$expected_kbd_sha" =~ ^[0-9a-f]{64}$ ]] ||
+        fail "KEYBOARD_GUIDE_SHA256 must be a 64-character hex digest"
+    actual_kbd_sha="$(sha256sum "$KEYBOARD_GUIDE_PACKAGE" | awk '{print $1}')"
+    [ "$actual_kbd_sha" = "$expected_kbd_sha" ] ||
+        fail "staged Keyboard-Guide package sha256 mismatch: expected $expected_kbd_sha, got $actual_kbd_sha"
+    kbd_name="$(dpkg-deb -f "$KEYBOARD_GUIDE_PACKAGE" Package)"
+    kbd_arch="$(dpkg-deb -f "$KEYBOARD_GUIDE_PACKAGE" Architecture)"
+    kbd_version="$(dpkg-deb -f "$KEYBOARD_GUIDE_PACKAGE" Version)"
+    [ "$kbd_name" = "$KEYBOARD_GUIDE_PKG_NAME" ] ||
+        fail "unexpected Keyboard-Guide package name '$kbd_name' (expected $KEYBOARD_GUIDE_PKG_NAME)"
+    [ "$kbd_arch" = "arm64" ] ||
+        fail "unexpected Keyboard-Guide package architecture '$kbd_arch' (expected arm64)"
+    [ "$kbd_version" = "$KEYBOARD_GUIDE_VERSION" ] ||
+        fail "Keyboard-Guide package version '$kbd_version' does not match KEYBOARD_GUIDE_VERSION '$KEYBOARD_GUIDE_VERSION'"
+
+    # Preflight the package payload: only the guide's own paths may be added;
+    # any file already owned by applaunch would be an overwrite and must fail
+    # before dpkg touches the installed launcher files.
+    while IFS= read -r member; do
+        [ -n "$member" ] || continue
+        if dpkg-query -S "/$member" 2>/dev/null | grep -q '^applaunch:'; then
+            fail "Keyboard-Guide package would overwrite applaunch file: /$member"
+        fi
+    done < <(dpkg-deb -c "$KEYBOARD_GUIDE_PACKAGE" |
+        awk '$1 !~ /^d/ { sub(/^\.\//, "", $NF); print $NF }')
+
+    if ! dpkg -i "$KEYBOARD_GUIDE_PACKAGE"; then
+        warn "Keyboard-Guide installation failed; collecting diagnostics"
+        dpkg --audit || true
+        dpkg-query -W -f='${Package}\t${Status}\t${Version}\n' \
+            "$KEYBOARD_GUIDE_PKG_NAME" 2>/dev/null || true
+        for dep in libc6 libstdc++6 libgcc-s1 libpulse0; do
+            dep_status="$(dpkg-query -W -f='${Status}' "$dep" 2>/dev/null || true)"
+            say "Keyboard-Guide dependency $dep: ${dep_status:-not installed}"
+        done
+        fail "failed to install Keyboard-Guide $KEYBOARD_GUIDE_VERSION"
+    fi
+
+    [ -z "$(dpkg --audit 2>/dev/null || true)" ] ||
+        fail "dpkg audit reports an unfinished package state after installing Keyboard-Guide"
+    KBD_GUIDE_STATUS="$(dpkg-query -W -f='${Status}' "$KEYBOARD_GUIDE_PKG_NAME" 2>/dev/null || true)"
+    [ "$KBD_GUIDE_STATUS" = "install ok installed" ] ||
+        fail "$KEYBOARD_GUIDE_PKG_NAME is not installed/configured (status: ${KBD_GUIDE_STATUS:-missing})"
+    [ -x /usr/share/APPLaunch/bin/M5CardputerZero-Keyboard-Guide ] ||
+        fail "missing executable: /usr/share/APPLaunch/bin/M5CardputerZero-Keyboard-Guide"
+    [ -d /usr/share/Keyboard-Guide/audio ] && [ ! -L /usr/share/Keyboard-Guide/audio ] ||
+        fail "missing directory: /usr/share/Keyboard-Guide/audio"
+    [ -f /usr/share/APPLaunch/applications/keyboard-guide.desktop ] &&
+        [ ! -L /usr/share/APPLaunch/applications/keyboard-guide.desktop ] ||
+        fail "missing regular file: /usr/share/APPLaunch/applications/keyboard-guide.desktop"
+
+    # Keyboard-Guide v1.0.1 hardcodes CardputerZero's I2C by-path
+    # (platform-3f804000.i2c-event). LaunchWizard's first-boot guide receives
+    # KEYBOARD_GUIDE_KEYBOARD_DEVICE through its env; patch the package's
+    # desktop Exec the same way so re-opening Keyboard Guide from APPLaunch on
+    # Q also reads the TCA8418 event node. APPLaunch allows an absolute
+    # /usr/bin/env executable and these non-shell-metacharacter arguments.
+    KBD_GUIDE_DESKTOP="/usr/share/APPLaunch/applications/keyboard-guide.desktop"
+    say "Patching Keyboard-Guide desktop entry for CardputerQ keyboard node"
+    sed -i "s|^Exec=.*\$|Exec=/usr/bin/env KEYBOARD_GUIDE_KEYBOARD_DEVICE=${KEYBOARD_GUIDE_DEVICE} /usr/share/APPLaunch/bin/M5CardputerZero-Keyboard-Guide|" \
+        "$KBD_GUIDE_DESKTOP" || fail "failed to patch Keyboard-Guide desktop entry"
+    KBD_GUIDE_EXEC="$(grep -m1 '^Exec=' "$KBD_GUIDE_DESKTOP" || true)"
+    [ "$KBD_GUIDE_EXEC" = "Exec=/usr/bin/env KEYBOARD_GUIDE_KEYBOARD_DEVICE=${KEYBOARD_GUIDE_DEVICE} /usr/share/APPLaunch/bin/M5CardputerZero-Keyboard-Guide" ] ||
+        fail "unexpected Keyboard-Guide desktop Exec after patch: ${KBD_GUIDE_EXEC:-missing}"
+
+    # The second dpkg -i must not have disturbed the launcher package files or
+    # its first-release hold.
+    [ -x /usr/share/APPLaunch/bin/M5CardputerZero-APPLaunch ] &&
+        [ -x /usr/share/APPLaunch/bin/LaunchWizard ] &&
+        [ -f "$SERVICE_FILE" ] ||
+        fail "applaunch files changed after installing Keyboard-Guide"
+    APPLAUNCH_STATUS_AFTER_KBD="$(dpkg-query -W -f='${Status}' applaunch 2>/dev/null || true)"
+    [ "$APPLAUNCH_STATUS_AFTER_KBD" = "hold ok installed" ] ||
+        fail "applaunch is no longer held after Keyboard-Guide install (status: ${APPLAUNCH_STATUS_AFTER_KBD:-missing})"
+
+    rm -f "$KEYBOARD_GUIDE_PACKAGE"
+    say "Keyboard-Guide $KEYBOARD_GUIDE_VERSION installed"
+else
+    say "LAUNCHER_KIOSK=no: skipping Keyboard-Guide installation"
 fi
 
 # --- Groups: Q wireless authorization and upstream device groups -----------
@@ -610,6 +773,207 @@ fi
 # The LightDM helper also records state=unchanged for kiosk=no; run it for
 # both modes so the buildinfo state always reflects the actual image policy.
 apply_lightdm_state
+
+# --- LaunchWizard first-boot flow (CardputerQ) ------------------------------
+
+setup_launchwizard_firstboot() {
+    local passwd_status="" ps_state="" chage_out="" last_line="" shadow_entry=""
+    local s_name="" s_hash="" s_last="" s_min="" s_max="" s_warn=""
+    local s_inact="" s_expire="" owner="" mode="" extra_lw="" p=""
+    local marker="" stale="" pi_artifact=""
+
+    [ "$LAUNCHER_USER" = "arduino" ] ||
+        fail "CardputerQ LaunchWizard first-boot flow requires LAUNCHER_USER=arduino, got: $LAUNCHER_USER"
+    [ "$LAUNCHER_DEFAULT_PASSWORD" = "arduino" ] ||
+        fail "CardputerQ LaunchWizard first-boot flow requires LAUNCHER_DEFAULT_PASSWORD=arduino, got: ${LAUNCHER_DEFAULT_PASSWORD:-empty}"
+    [ -x /usr/share/APPLaunch/bin/LaunchWizard ] ||
+        fail "missing executable: /usr/share/APPLaunch/bin/LaunchWizard"
+    [ -f "$HELPERS/files/LaunchWizard.service" ] ||
+        fail "missing staged unit: $HELPERS/files/LaunchWizard.service"
+
+    # Factory credentials: LaunchWizard's CardputerQ detection only treats the
+    # fixed arduino account with password arduino as an unconfigured device; the
+    # wizard then lets the user set a new password for that account.
+    say "Configuring LaunchWizard first-boot factory credentials for $LAUNCHER_USER"
+    if ! printf '%s:%s\n' "$LAUNCHER_USER" "$LAUNCHER_DEFAULT_PASSWORD" |
+        chpasswd -c SHA512; then
+        fail "chpasswd failed for $LAUNCHER_USER"
+    fi
+    # The upstream rootfs ships sp_lstchg=0, which makes user@1000 PAM fail with
+    # "expired password for user arduino (root enforced)". chpasswd's default
+    # last-change day is the build date, which can be later than the device's
+    # first-boot clock; pin it to day 1 (1970-01-02) and clear the aging limits
+    # so the account is never expired or forced to change before the wizard.
+    chage -d 1 -M 99999 -I -1 -E -1 "$LAUNCHER_USER" ||
+        fail "chage normalization failed for $LAUNCHER_USER"
+
+    passwd_status="$(passwd -S "$LAUNCHER_USER" 2>&1)" ||
+        fail "passwd -S failed for $LAUNCHER_USER: $passwd_status"
+    read -r _ ps_state _ <<<"$passwd_status" || true
+    [ "$ps_state" = "P" ] ||
+        fail "passwd -S $LAUNCHER_USER does not report a usable password (P): $passwd_status"
+
+    chage_out="$(chage -l "$LAUNCHER_USER" 2>&1)" ||
+        fail "chage -l failed for $LAUNCHER_USER: $chage_out"
+    if grep -Eiq 'must be changed' <<<"$chage_out"; then
+        fail "chage -l reports the password must be changed for $LAUNCHER_USER: $chage_out"
+    fi
+    last_line="$(grep -m1 -Ei '^Last password change' <<<"$chage_out" || true)"
+    [ -n "$last_line" ] ||
+        fail "chage -l did not report a last password change for $LAUNCHER_USER: $chage_out"
+    case "$last_line" in
+        *never*) fail "chage -l reports no last password change for $LAUNCHER_USER: $last_line" ;;
+    esac
+
+    if [ ! -f /etc/shadow ] || [ -L /etc/shadow ]; then
+        fail "missing regular /etc/shadow"
+    fi
+    shadow_entry="$(awk -F: -v u="$LAUNCHER_USER" '$1 == u { print; exit }' /etc/shadow)" ||
+        fail "failed to read /etc/shadow"
+    [ -n "$shadow_entry" ] || fail "no /etc/shadow entry for $LAUNCHER_USER"
+    IFS=: read -r s_name s_hash s_last s_min s_max s_warn s_inact s_expire <<<"$shadow_entry" ||
+        true
+    case "$s_hash" in
+        '$'*) ;;
+        *) fail "shadow hash for $LAUNCHER_USER is not a usable crypt hash" ;;
+    esac
+    case "$s_last" in
+        '' | *[!0-9]*) fail "shadow last-change field for $LAUNCHER_USER is not numeric: '$s_last'" ;;
+    esac
+    [ "$s_last" -gt 0 ] ||
+        fail "shadow last-change field for $LAUNCHER_USER is $s_last; expected > 0 (must not force a password change)"
+    case "$s_max" in
+        '' | *[!0-9]*) fail "shadow max-days field for $LAUNCHER_USER is not numeric: '$s_max'" ;;
+    esac
+    [ "$s_max" -gt 0 ] ||
+        fail "shadow max-days field for $LAUNCHER_USER is $s_max; expected a positive value"
+    case "$s_inact" in
+        '' | -1) ;;
+        *) fail "shadow inactive field for $LAUNCHER_USER is '$s_inact'; expected empty or -1" ;;
+    esac
+    case "$s_expire" in
+        '' | -1) ;;
+        *) fail "shadow expire field for $LAUNCHER_USER is '$s_expire'; expected empty or -1" ;;
+    esac
+    say "LaunchWizard first-boot flow: ${LAUNCHER_USER} factory credentials installed (${LAUNCHER_USER}/${LAUNCHER_DEFAULT_PASSWORD})"
+
+    # Q-specific unit: no Plymouth/LightDM on UNO Q. It runs after user@1000 so
+    # LaunchWizard can stop the user APPLaunch before drawing and hand the
+    # display back on completion. Never mask the unit.
+    say "Installing LaunchWizard.service"
+    if [ -e /etc/systemd/system/LaunchWizard.service ] ||
+        [ -L /etc/systemd/system/LaunchWizard.service ]; then
+        fail "unexpected /etc/systemd/system/LaunchWizard.service override or mask"
+    fi
+    extra_lw="$(find /etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system \
+        -mindepth 1 -maxdepth 2 -name 'LaunchWizard.service' -print 2>/dev/null |
+        while IFS= read -r p; do
+            [ "$p" = "$LW_WANTS_LINK" ] || printf '%s\n' "$p"
+        done || true)"
+    [ -z "$extra_lw" ] || fail "unexpected LaunchWizard.service override/link: $extra_lw"
+    if [ ! -L /lib ] &&
+        { [ -e /lib/systemd/system/LaunchWizard.service ] ||
+            [ -L /lib/systemd/system/LaunchWizard.service ]; }; then
+        fail "unexpected duplicate LaunchWizard.service under /lib/systemd/system"
+    fi
+    ensure_dir /usr/lib/systemd/system 0755
+    install_managed_file "$HELPERS/files/LaunchWizard.service" "$LW_UNIT" 0644
+    [ "$(stat -c '%u:%g' "$LW_UNIT" 2>/dev/null || true)" = "0:0" ] &&
+        [ "$(stat -c '%a' "$LW_UNIT" 2>/dev/null || true)" = "644" ] ||
+        fail "unexpected LaunchWizard.service owner/mode after install"
+
+    ensure_dir /etc/systemd/system 0755
+    ensure_dir /etc/systemd/system/multi-user.target.wants 0755
+    if [ -L "$LW_WANTS_LINK" ]; then
+        [ "$(readlink "$LW_WANTS_LINK")" = "$LW_UNIT" ] ||
+            fail "$LW_WANTS_LINK points to $(readlink "$LW_WANTS_LINK"), expected $LW_UNIT"
+    elif [ -e "$LW_WANTS_LINK" ]; then
+        fail "$LW_WANTS_LINK exists but is not a symlink"
+    else
+        ln -s -- "$LW_UNIT" "$LW_WANTS_LINK" || fail "failed to enable LaunchWizard.service"
+    fi
+    [ -L "$LW_WANTS_LINK" ] && [ "$(readlink "$LW_WANTS_LINK")" = "$LW_UNIT" ] ||
+        fail "LaunchWizard.service enable link is missing or wrong"
+    [ "$(readlink -f "$LW_WANTS_LINK" 2>/dev/null || true)" = "$LW_UNIT" ] ||
+        fail "LaunchWizard.service enable link does not resolve to $LW_UNIT"
+    [ ! -e /etc/systemd/system/LaunchWizard.service ] &&
+        [ ! -L /etc/systemd/system/LaunchWizard.service ] ||
+        fail "LaunchWizard.service must not be masked or overridden in /etc/systemd/system"
+
+    # First-boot state markers: LaunchWizard runs OOBE and the one-shot keyboard
+    # guide (which it consumes on success). Remove stale expansion/migration
+    # journals so the Q image never expands the partition or runs Zero's
+    # account migration, and never install Raspberry Pi OOBE markers.
+    say "Writing LaunchWizard first-boot markers"
+    if [ -L "$LW_STATE_DIR" ]; then
+        fail "refusing symlinked LaunchWizard state directory: $LW_STATE_DIR"
+    fi
+    if [ -e "$LW_STATE_DIR" ] && [ ! -d "$LW_STATE_DIR" ]; then
+        fail "$LW_STATE_DIR exists but is not a directory"
+    fi
+    install -d -m 0700 -o 0 -g 0 -- "$LW_STATE_DIR" ||
+        fail "failed to create $LW_STATE_DIR"
+    chown 0:0 -- "$LW_STATE_DIR" || fail "failed to chown $LW_STATE_DIR"
+    chmod 0700 -- "$LW_STATE_DIR" || fail "failed to chmod $LW_STATE_DIR"
+    [ "$(stat -c '%u:%g' "$LW_STATE_DIR" 2>/dev/null || true)" = "0:0" ] &&
+        [ "$(stat -c '%a' "$LW_STATE_DIR" 2>/dev/null || true)" = "700" ] ||
+        fail "unexpected ownership/mode for $LW_STATE_DIR: $(stat -c '%u:%g %a' "$LW_STATE_DIR" 2>/dev/null || true)"
+    for marker in run-oobe run-keyboard-guide; do
+        p="$LW_STATE_DIR/$marker"
+        if [ -L "$p" ]; then
+            fail "refusing symlinked LaunchWizard marker: $p"
+        fi
+        if [ -e "$p" ] && [ ! -f "$p" ]; then
+            fail "LaunchWizard marker is not a regular file: $p"
+        fi
+        install -m 0600 -o 0 -g 0 /dev/null "$p" ||
+            fail "failed to write LaunchWizard marker: $p"
+        [ -f "$p" ] && [ ! -L "$p" ] ||
+            fail "LaunchWizard marker is not a regular file: $p"
+        [ "$(stat -c '%u:%g' "$p" 2>/dev/null || true)" = "0:0" ] &&
+            [ "$(stat -c '%a' "$p" 2>/dev/null || true)" = "600" ] ||
+            fail "LaunchWizard marker $p has owner/mode $(stat -c '%u:%g %a' "$p" 2>/dev/null || true), expected 0:0 600"
+    done
+    for stale in rootfs-expansion-attempted account-migration.state; do
+        p="$LW_STATE_DIR/$stale"
+        if [ -d "$p" ] && [ ! -L "$p" ]; then
+            fail "unexpected directory at LaunchWizard state path: $p"
+        fi
+        rm -f -- "$p" || fail "failed to remove stale LaunchWizard state: $p"
+        [ ! -e "$p" ] && [ ! -L "$p" ] ||
+            fail "stale LaunchWizard state remains: $p"
+    done
+
+    # Raspberry Pi OOBE artifacts must not exist on UNO Q (LaunchWizard's Q
+    # flow skips piwiz/userconfig/LightDM autologin/raspi-config).
+    for pi_artifact in \
+        /etc/xdg/autostart/piwiz.desktop \
+        /etc/lightdm/lightdm.conf.d/99-cardputerzero-firstboot.conf \
+        /etc/lightdm/lightdm.conf.d/50-launchwizard-autologin.conf \
+        /usr/lib/systemd/system/userconfig.service \
+        /usr/lib/userconf-pi/userconf \
+        /usr/bin/piwiz \
+        /usr/sbin/piwiz; do
+        if [ -e "$pi_artifact" ] || [ -L "$pi_artifact" ]; then
+            fail "unexpected Raspberry Pi OOBE artifact on UNO Q: $pi_artifact"
+        fi
+    done
+
+    say "LaunchWizard first-boot flow installed"
+}
+
+if [ "$LAUNCHER_KIOSK" = yes ]; then
+    setup_launchwizard_firstboot
+else
+    say "LAUNCHER_KIOSK=no: skipping LaunchWizard first-boot flow setup"
+fi
+
+# Re-check the normalized top-level ownership after package/postinst work.
+for top in / /etc /usr; do
+    owner="$(stat -c '%u:%g' -- "$top" 2>/dev/null || true)"
+    [ "$owner" = "0:0" ] ||
+        fail "$top is owned by ${owner:-unknown} after installation, expected 0:0"
+done
 
 # --- Provenance -------------------------------------------------------------
 

@@ -13,8 +13,13 @@
 # /home/arduino partition (HOME_PARTITION) is mounted at its real mountpoint,
 # so the per-user systemd enable link and the launcher settings live on the
 # home partition. Before dpkg the installer writes /etc/applaunch/platform
-# (cardputerq) so the shared package skips Raspberry Pi migration logic. The
-# Q image policy is:
+# (cardputerq) so the shared package skips Raspberry Pi migration logic. It
+# also normalizes the upstream 1001:1001 ownership of /, /etc and /usr to
+# root:root (systemd-tmpfiles/urm.service reject the unsafe path transition).
+# In kiosk mode the Q first-boot flow is installed: the pinned Keyboard-Guide
+# release deb (KEYBOARD_GUIDE_*) and LaunchWizard.service with the run-oobe /
+# run-keyboard-guide markers, plus the arduino/arduino factory credentials that
+# LaunchWizard's Q factory detection expects. The Q image policy is:
 #   - ADB: preserve Arduino's adbd and /adb_keys byte/metadata-identically;
 #     remove only CardputerZero's cardputer-adb-hotplug unit and links,
 #   - first-release update lock: apt-mark hold applaunch and mask
@@ -22,18 +27,22 @@
 #   - dedicated cpq-network/cpq-rfkill groups and udev/polkit rules, plus the
 #     upstream audio/video/input/gpiod groups for the launcher user,
 #   - cpq-audio-gpio.service TimeoutStartSec=30s drop-in,
-#   - kiosk mode (LAUNCHER_KIOSK=yes): disable LightDM and optionally mask it
-#     persistently (LAUNCHER_MASK_LIGHTDM=yes, the default), set default.target
-#     to multi-user.target, enable linger and order user@1000 after local-fs
-#     and cpq-audio-gpio,
+#   - kiosk mode (LAUNCHER_KIOSK=yes): LaunchWizard first boot (keyboard guide
+#     -> account/password setup -> APPLaunch handoff), Keyboard-Guide deb
+#     installation, disable LightDM and optionally mask it persistently
+#     (LAUNCHER_MASK_LIGHTDM=yes, the default), set default.target to
+#     multi-user.target, enable linger and order user@1000 after local-fs and
+#     cpq-audio-gpio,
 #   - LAUNCHER_KIOSK=no leaves LightDM, default.target, linger and the desktop
-#     boot path untouched; the Q markers/groups/rules/update lock still apply.
+#     boot path untouched and skips LaunchWizard/Keyboard-Guide; the Q
+#     markers/groups/rules/update lock still apply.
 #
 # The rootfs /tmp stays mode 1777; the package and helper scripts are staged
 # in a private 0700 directory under it and removed on success and failure.
 #
 # Provenance is rewritten in /etc/buildinfo as LAUNCHER_* keys (idempotent on
-# rerun; see lib/buildinfo.sh).
+# rerun; see lib/buildinfo.sh), including LAUNCHER_FIRSTBOOT and
+# LAUNCHER_KEYBOARD_GUIDE_VERSION.
 #
 set -euo pipefail
 
@@ -55,8 +64,15 @@ require_cmd mount umount chroot mountpoint dpkg-deb sha256sum dumpe2fs awk sed f
     install mktemp readlink tr cat dirname basename rm mkdir stat
 
 LAUNCHER_USER="${LAUNCHER_USER:-arduino}"
+LAUNCHER_DEFAULT_PASSWORD="${LAUNCHER_DEFAULT_PASSWORD:-}"
 LAUNCHER_KIOSK="${LAUNCHER_KIOSK:-yes}"
 LAUNCHER_MASK_LIGHTDM="${LAUNCHER_MASK_LIGHTDM:-yes}"
+KEYBOARD_GUIDE_ENABLE="${KEYBOARD_GUIDE_ENABLE:-yes}"
+KEYBOARD_GUIDE_VERSION="${KEYBOARD_GUIDE_VERSION:-}"
+KEYBOARD_GUIDE_URL="${KEYBOARD_GUIDE_URL:-}"
+KEYBOARD_GUIDE_SHA256="${KEYBOARD_GUIDE_SHA256:-}"
+KEYBOARD_GUIDE_DEB_FILE="${KEYBOARD_GUIDE_DEB_FILE:-}"
+KEYBOARD_GUIDE_DEVICE="${KEYBOARD_GUIDE_DEVICE:-}"
 HOME_PARTITION="${HOME_PARTITION:-}"
 [ -n "$LAUNCHER_USER" ] || die "LAUNCHER_USER is not set"
 [ -n "${LAUNCHER_VERSION:-}" ] || die "LAUNCHER_VERSION is not set"
@@ -70,6 +86,28 @@ case "$LAUNCHER_MASK_LIGHTDM" in
     yes | no) ;;
     *) die "LAUNCHER_MASK_LIGHTDM must be yes or no, got: $LAUNCHER_MASK_LIGHTDM" ;;
 esac
+case "$KEYBOARD_GUIDE_ENABLE" in
+    yes | no) ;;
+    *) die "KEYBOARD_GUIDE_ENABLE must be yes or no, got: $KEYBOARD_GUIDE_ENABLE" ;;
+esac
+
+# CardputerQ's LaunchWizard first-boot flow only treats the fixed arduino
+# account with the arduino factory password as an unconfigured device; the
+# wizard itself configures the password. Fail early instead of baking an image
+# that would skip the wizard or fail its factory-credential detection.
+if [ "$LAUNCHER_KIOSK" = yes ]; then
+    [ "$LAUNCHER_USER" = "arduino" ] ||
+        die "CardputerQ LaunchWizard first-boot flow requires LAUNCHER_USER=arduino, got: ${LAUNCHER_USER:-empty}"
+    [ "$LAUNCHER_DEFAULT_PASSWORD" = "arduino" ] ||
+        die "CardputerQ LaunchWizard first-boot flow requires LAUNCHER_DEFAULT_PASSWORD=arduino (LaunchWizard only treats arduino/arduino as factory state), got: ${LAUNCHER_DEFAULT_PASSWORD:-empty}"
+    [ "$KEYBOARD_GUIDE_ENABLE" = "yes" ] ||
+        die "CardputerQ LaunchWizard first-boot flow requires KEYBOARD_GUIDE_ENABLE=yes (use LAUNCHER_KIOSK=no to skip LaunchWizard and Keyboard-Guide), got: $KEYBOARD_GUIDE_ENABLE"
+    [ -n "$KEYBOARD_GUIDE_VERSION" ] || die "KEYBOARD_GUIDE_VERSION is not set"
+    [[ "$KEYBOARD_GUIDE_SHA256" =~ ^[0-9a-fA-F]{64}$ ]] ||
+        die "KEYBOARD_GUIDE_SHA256 must be a 64-character hex digest"
+    [[ "$KEYBOARD_GUIDE_DEVICE" =~ ^/dev/input/[A-Za-z0-9._:@+/-]+$ ]] ||
+        die "KEYBOARD_GUIDE_DEVICE must be an absolute /dev/input path, got: ${KEYBOARD_GUIDE_DEVICE:-empty}"
+fi
 
 for helper in \
     "$STAGE_DIR/install-in-chroot.sh" \
@@ -83,7 +121,8 @@ for helper in \
     "$STAGE_DIR/files/49-cpq-network.rules" \
     "$STAGE_DIR/files/99-cardputerq-rfkill.rules" \
     "$STAGE_DIR/files/applaunch-power.conf" \
-    "$STAGE_DIR/files/40-cpq-timeout.conf"; do
+    "$STAGE_DIR/files/40-cpq-timeout.conf" \
+    "$STAGE_DIR/files/LaunchWizard.service"; do
     [ -f "$helper" ] || die "missing stage 27 input: $helper"
 done
 
@@ -193,6 +232,76 @@ if [ "$PKG_VERSION" != "$LAUNCHER_VERSION" ]; then
 fi
 DEB_SHA256="$(sha256sum "$DEB" | awk '{print $1}')"
 log "APPLaunch package: $PKG_NAME $PKG_VERSION $PKG_ARCH (sha256 $DEB_SHA256)"
+
+# --- Obtain Keyboard-Guide on the build host --------------------------------
+
+KBD_GUIDE_DEB=""
+KBD_GUIDE_NAME=""
+KBD_GUIDE_ARCH=""
+KBD_GUIDE_PKG_VERSION=""
+if [ "$LAUNCHER_KIOSK" = yes ]; then
+    expected_sha="$(printf '%s' "$KEYBOARD_GUIDE_SHA256" | tr '[:upper:]' '[:lower:]')"
+    [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]] ||
+        die "KEYBOARD_GUIDE_SHA256 must be a 64-character hex digest"
+    if [ -n "$KEYBOARD_GUIDE_DEB_FILE" ]; then
+        case "$KEYBOARD_GUIDE_DEB_FILE" in
+            /*) KBD_GUIDE_DEB="$KEYBOARD_GUIDE_DEB_FILE" ;;
+            *) KBD_GUIDE_DEB="$REPO_ROOT/$KEYBOARD_GUIDE_DEB_FILE" ;;
+        esac
+        [ -f "$KBD_GUIDE_DEB" ] ||
+            die "KEYBOARD_GUIDE_DEB_FILE does not exist: $KEYBOARD_GUIDE_DEB_FILE"
+        log "Using prebuilt Keyboard-Guide package: $KBD_GUIDE_DEB"
+    else
+        [ -n "$KEYBOARD_GUIDE_URL" ] ||
+            die "KEYBOARD_GUIDE_URL is not set (or set KEYBOARD_GUIDE_DEB_FILE)"
+        require_cmd curl
+        filename="${KEYBOARD_GUIDE_URL##*/}"
+        filename="${filename%%\?*}"
+        case "$filename" in
+            *.deb) ;;
+            *) filename="m5cardputerzero-keyboard-guide_${KEYBOARD_GUIDE_VERSION}_arm64.deb" ;;
+        esac
+        KBD_GUIDE_DIR="$WORK_DIR/keyboard-guide-deb"
+        mkdir -p "$KBD_GUIDE_DIR"
+        KBD_GUIDE_DEB="$KBD_GUIDE_DIR/$filename"
+        if [ -f "$KBD_GUIDE_DEB" ] &&
+            [ "$(sha256sum "$KBD_GUIDE_DEB" | awk '{print $1}')" = "$expected_sha" ]; then
+            log "Using cached Keyboard-Guide package: $KBD_GUIDE_DEB"
+        else
+            log "Downloading Keyboard-Guide package: $KEYBOARD_GUIDE_URL"
+            if ! curl -fsSL --retry 5 --retry-all-errors --connect-timeout 15 --max-time 600 \
+                -o "$KBD_GUIDE_DEB.tmp" -L "$KEYBOARD_GUIDE_URL"; then
+                rm -f "$KBD_GUIDE_DEB.tmp"
+                die "failed to download Keyboard-Guide package: $KEYBOARD_GUIDE_URL"
+            fi
+            actual_sha="$(sha256sum "$KBD_GUIDE_DEB.tmp" | awk '{print $1}')"
+            if [ "$actual_sha" != "$expected_sha" ]; then
+                rm -f "$KBD_GUIDE_DEB.tmp"
+                die "Keyboard-Guide package sha256 mismatch: expected $expected_sha, got $actual_sha"
+            fi
+            mv -f "$KBD_GUIDE_DEB.tmp" "$KBD_GUIDE_DEB"
+        fi
+    fi
+
+    [ -f "$KBD_GUIDE_DEB" ] || die "Keyboard-Guide package not found: $KBD_GUIDE_DEB"
+    actual_sha="$(sha256sum "$KBD_GUIDE_DEB" | awk '{print $1}')"
+    [ "$actual_sha" = "$expected_sha" ] ||
+        die "Keyboard-Guide package sha256 mismatch: expected $expected_sha, got $actual_sha"
+    dpkg-deb --info "$KBD_GUIDE_DEB" >/dev/null 2>&1 ||
+        die "not a valid Debian package: $KBD_GUIDE_DEB"
+    KBD_GUIDE_NAME="$(dpkg-deb -f "$KBD_GUIDE_DEB" Package)"
+    KBD_GUIDE_ARCH="$(dpkg-deb -f "$KBD_GUIDE_DEB" Architecture)"
+    KBD_GUIDE_PKG_VERSION="$(dpkg-deb -f "$KBD_GUIDE_DEB" Version)"
+    [ "$KBD_GUIDE_NAME" = "m5cardputerzero-keyboard-guide" ] ||
+        die "unexpected Keyboard-Guide package name '$KBD_GUIDE_NAME' (expected m5cardputerzero-keyboard-guide)"
+    [ "$KBD_GUIDE_ARCH" = "arm64" ] ||
+        die "unexpected Keyboard-Guide package architecture '$KBD_GUIDE_ARCH' (expected arm64)"
+    [ "$KBD_GUIDE_PKG_VERSION" = "$KEYBOARD_GUIDE_VERSION" ] ||
+        die "Keyboard-Guide package version '$KBD_GUIDE_PKG_VERSION' does not match KEYBOARD_GUIDE_VERSION '$KEYBOARD_GUIDE_VERSION'"
+    log "Keyboard-Guide package: $KBD_GUIDE_NAME $KBD_GUIDE_PKG_VERSION $KBD_GUIDE_ARCH (sha256 $actual_sha)"
+else
+    log "LAUNCHER_KIOSK=no: skipping Keyboard-Guide staging and LaunchWizard first-boot flow"
+fi
 
 # --- Mount rootfs and the separate home partition ---------------------------
 
@@ -315,6 +424,9 @@ log "Private staging directory: $STAGE_TMP_GUEST (root-only, removed after insta
 
 "${SUDO[@]}" install -d -m 0700 "$STAGE_TMP_HOST/files"
 "${SUDO[@]}" install -m 0600 "$DEB" "$STAGE_TMP_HOST/unoq-applaunch.deb"
+if [ -n "$KBD_GUIDE_DEB" ]; then
+    "${SUDO[@]}" install -m 0600 "$KBD_GUIDE_DEB" "$STAGE_TMP_HOST/keyboard-guide.deb"
+fi
 for script in \
     install-in-chroot.sh \
     lightdm-state.sh \
@@ -330,7 +442,8 @@ for f in \
     49-cpq-network.rules \
     99-cardputerq-rfkill.rules \
     applaunch-power.conf \
-    40-cpq-timeout.conf; do
+    40-cpq-timeout.conf \
+    LaunchWizard.service; do
     "${SUDO[@]}" install -m 0644 "$STAGE_DIR/files/$f" "$STAGE_TMP_HOST/files/$f"
 done
 
@@ -340,8 +453,14 @@ chroot_run "$MNT" \
     LAUNCHER_HELPERS_DIR="$STAGE_TMP_GUEST" \
     LAUNCHER_USER="$LAUNCHER_USER" \
     LAUNCHER_UID=1000 \
+    LAUNCHER_DEFAULT_PASSWORD="$LAUNCHER_DEFAULT_PASSWORD" \
     LAUNCHER_KIOSK="$LAUNCHER_KIOSK" \
     LAUNCHER_MASK_LIGHTDM="$LAUNCHER_MASK_LIGHTDM" \
+    KEYBOARD_GUIDE_ENABLE="$KEYBOARD_GUIDE_ENABLE" \
+    KEYBOARD_GUIDE_PACKAGE="${KBD_GUIDE_DEB:+$STAGE_TMP_GUEST/keyboard-guide.deb}" \
+    KEYBOARD_GUIDE_VERSION="$KEYBOARD_GUIDE_VERSION" \
+    KEYBOARD_GUIDE_SHA256="$KEYBOARD_GUIDE_SHA256" \
+    KEYBOARD_GUIDE_DEVICE="$KEYBOARD_GUIDE_DEVICE" \
     /bin/bash "$STAGE_TMP_GUEST/install-in-chroot.sh"
 
 # The installer removes its own private work directory and ADB guard; the
@@ -360,12 +479,33 @@ leftover_work="$(find "$MNT/tmp" -mindepth 1 -maxdepth 1 -name 'unoq-launcher-wo
     die "installer did not write a regular /etc/applaunch/platform marker"
 [ "$(cat "$MNT/etc/applaunch/platform" 2>/dev/null || true)" = "cardputerq" ] ||
     die "unexpected /etc/applaunch/platform content"
+if [ "$LAUNCHER_KIOSK" = yes ]; then
+    [ -f "$MNT/usr/lib/systemd/system/LaunchWizard.service" ] &&
+        [ ! -L "$MNT/usr/lib/systemd/system/LaunchWizard.service" ] ||
+        die "installer did not install a regular /usr/lib/systemd/system/LaunchWizard.service"
+    lw_link="$MNT/etc/systemd/system/multi-user.target.wants/LaunchWizard.service"
+    [ -L "$lw_link" ] &&
+        [ "$(readlink "$lw_link")" = "/usr/lib/systemd/system/LaunchWizard.service" ] ||
+        die "installer did not enable LaunchWizard.service in multi-user.target.wants"
+    [ -f "$MNT/var/lib/LaunchWizard/run-oobe" ] &&
+        [ -f "$MNT/var/lib/LaunchWizard/run-keyboard-guide" ] ||
+        die "installer did not create the LaunchWizard first-boot markers"
+    [ -x "$MNT/usr/share/APPLaunch/bin/M5CardputerZero-Keyboard-Guide" ] ||
+        die "installer did not install the Keyboard-Guide binary"
+fi
 
 # --- Record provenance ------------------------------------------------------
 
 log "Recording launcher provenance in /etc/buildinfo"
 # Keep the runtime/result keys written inside the chroot (ADB states, LightDM
 # state, platform) and replace only the keys this host script owns.
+if [ "$LAUNCHER_KIOSK" = yes ]; then
+    LAUNCHER_FIRSTBOOT="launchwizard"
+    RECORDED_KEYBOARD_GUIDE_VERSION="$KEYBOARD_GUIDE_VERSION"
+else
+    LAUNCHER_FIRSTBOOT="none"
+    RECORDED_KEYBOARD_GUIDE_VERSION="none"
+fi
 buildinfo_compose "$MNT/etc/buildinfo" \
     "$BUILDINFO_LAUNCHER_HOST_DROP" \
     "LAUNCHER_PACKAGE=$PKG_NAME" \
@@ -376,10 +516,12 @@ buildinfo_compose "$MNT/etc/buildinfo" \
     "LAUNCHER_COMMIT=$LAUNCHER_COMMIT" \
     "LAUNCHER_USER=$LAUNCHER_USER" \
     "LAUNCHER_KIOSK=$LAUNCHER_KIOSK" \
-    "LAUNCHER_MASK_LIGHTDM=$LAUNCHER_MASK_LIGHTDM" >"$TMP_DIR/buildinfo"
+    "LAUNCHER_MASK_LIGHTDM=$LAUNCHER_MASK_LIGHTDM" \
+    "LAUNCHER_FIRSTBOOT=$LAUNCHER_FIRSTBOOT" \
+    "LAUNCHER_KEYBOARD_GUIDE_VERSION=$RECORDED_KEYBOARD_GUIDE_VERSION" >"$TMP_DIR/buildinfo"
 "${SUDO[@]}" install -m 0644 "$TMP_DIR/buildinfo" "$MNT/etc/buildinfo"
 
 "${SUDO[@]}" sync
 cleanup 0 || die "failed to unmount home/rootfs after installing APPLaunch"
 trap - EXIT
-log "APPLaunch $PKG_VERSION installed ($LAUNCHER_SOURCE; kiosk=$LAUNCHER_KIOSK mask_lightdm=$LAUNCHER_MASK_LIGHTDM)"
+log "APPLaunch $PKG_VERSION installed ($LAUNCHER_SOURCE; kiosk=$LAUNCHER_KIOSK mask_lightdm=$LAUNCHER_MASK_LIGHTDM firstboot=$LAUNCHER_FIRSTBOOT keyboard_guide=$RECORDED_KEYBOARD_GUIDE_VERSION)"

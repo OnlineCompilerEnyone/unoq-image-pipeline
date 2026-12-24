@@ -70,17 +70,21 @@ stages/
   26-efi-boot/               merged DTB + systemd-boot entry on the ESP
     run.sh                   mount ESP + rootfs, install DTB/entry, set default
     files/usr/local/bin/     cardputerzeroq-boot-mode scheme switch
-  27-launcher/               build/fetch + install the APPLaunch launcher
-    run.sh                   obtain deb, mount rootfs+home, stage under /tmp, install
+  27-launcher/               build/fetch + install APPLaunch, LaunchWizard first boot
+    run.sh                   obtain applaunch/Keyboard-Guide debs, mount rootfs+home,
+                             stage under /tmp, install
     build-launcher.sh        host cross-build of the pinned launcher commit
-    install-in-chroot.sh     platform marker, dpkg -i, ADB guard, groups/rules,
-                             update lock, kiosk/LightDM state, buildinfo
+    install-in-chroot.sh     root ownership, platform marker, dpkg -i, ADB guard,
+                             Keyboard-Guide, arduino factory credentials,
+                             LaunchWizard unit/markers, groups/rules, update lock,
+                             kiosk/LightDM state, buildinfo
     lightdm-state.sh         offline LightDM disable/mask state machine (+ verify)
     user-service-link.sh     per-user enable link repair (+ verify)
     platform-marker.sh       /etc/applaunch/platform apply/verify
     staging.sh               /tmp 1777 preservation + private staging (+ check)
     files/                   backlight/rfkill udev rules, polkit rule,
-                             applaunch-power tmpfiles, cpq-audio-gpio timeout
+                             applaunch-power tmpfiles, cpq-audio-gpio timeout,
+                             LaunchWizard.service
   28-devcfg/                 SE0 SPI devcfg payload + rawprogram mapping
     run.sh                   copy devcfg_SPI.mbn, map devcfg_a/b, verify
     apply-devcfg.py          idempotent XML patch + verifier (apply/verify)
@@ -94,7 +98,9 @@ tests/devcfg-fixtures.sh     root-free fixture tests for stage 28 XML patch/veri
 tests/verify-image.sh        checksum, ESP/rootfs/home layout, e2fsck, info.json
 tests/verify-driver.sh       modules, firmware, DTBOs, udev, audio, deps, buildinfo
 tests/verify-launcher.sh     applaunch package/update lock, platform marker, groups,
-                             LightDM state, kiosk state, user link, ADB, buildinfo
+                             LightDM state, kiosk state, LaunchWizard first boot,
+                             Keyboard-Guide, arduino factory account, user link,
+                             ADB, buildinfo
 tests/verify-efi.sh          ESP entries, loader.conf, merged DTB
 tests/verify-devcfg.sh       flash/devcfg_SPI.mbn hash, devcfg_a/b mapping, stock devcfg
 tests/size-report.sh         rootfs/ESP/home size + launcher/driver/EFI inventory (CI, root)
@@ -209,14 +215,21 @@ Edit `config/build.conf`:
 | `LAUNCHER_ENABLE` | `yes` to install APPLaunch (stage 27); `no` skips it |
 | `LAUNCHER_REPO_URL` | launcher source repository (`CardputerZero/launcher`) |
 | `LAUNCHER_REF` | pinned full commit of the launcher source; bump with `LAUNCHER_VERSION` |
-| `LAUNCHER_VERSION` | expected Debian package version (`0.6.111+cpq.e73c6b8`; the binary version is the part before `+`); the `+cpq.<commit>` suffix keeps it newer than the matching release |
+| `LAUNCHER_VERSION` | expected Debian package version (`0.6.112+cpq.2b9281f`; the binary version is the part before `+`); the `+cpq.<commit>` suffix keeps it newer than the matching release |
 | `LAUNCHER_REVISION` | Debian package revision suffix (`m5stack1`; part of the `.deb` filename) |
 | `LAUNCHER_CHANNEL` | display channel passed to the launcher build (`cpq`) |
 | `LAUNCHER_DEB_FILE` | optional prebuilt `.deb` (absolute or repo-relative); skips the source build |
 | `LAUNCHER_DEB_URL` / `LAUNCHER_SHA256` | optional prebuilt download; `LAUNCHER_SHA256` is required for a URL |
 | `LAUNCHER_USER` | image user that runs APPLaunch (`arduino`, UID 1000) |
-| `LAUNCHER_KIOSK` | `yes` disables LightDM, sets `default.target` to `multi-user.target`, enables linger and starts APPLaunch at boot; `no` installs/enables APPLaunch but leaves LightDM, `default.target`, linger and the desktop default unchanged |
+| `LAUNCHER_DEFAULT_PASSWORD` | factory password for `LAUNCHER_USER` (`arduino`; must stay `arduino` in kiosk mode because LaunchWizard's Q factory detection only treats `arduino/arduino` as unconfigured; the wizard then sets a new password for the fixed `arduino` account) |
+| `LAUNCHER_KIOSK` | `yes` boots the CardputerQ first-boot flow (LaunchWizard + Keyboard-Guide) and then APPLaunch: disables LightDM, sets `default.target` to `multi-user.target`, enables linger, orders `user@1000` and starts APPLaunch at boot; `no` installs/enables APPLaunch but leaves LightDM, `default.target`, linger and the desktop default unchanged, and skips LaunchWizard/Keyboard-Guide and the factory password setup |
 | `LAUNCHER_MASK_LIGHTDM` | `yes` (default; only effective with `LAUNCHER_KIOSK=yes`) disables LightDM and creates/keeps the top-level `/etc/systemd/system/lightdm.service -> /dev/null` mask; `no` disables only and does not create (or remove an existing) mask; `yes`/`no` only. Overridable from the environment like `ZSTD_LEVEL` |
+| `KEYBOARD_GUIDE_ENABLE` | `yes` (required with `LAUNCHER_KIOSK=yes`) installs the pinned Keyboard-Guide release deb for LaunchWizard's one-shot keyboard tutorial; `LAUNCHER_KIOSK=no` skips it. `no` with `LAUNCHER_KIOSK=yes` fails the build |
+| `KEYBOARD_GUIDE_VERSION` | pinned Keyboard-Guide package version (`1.0.1`); the installed package `Version` must match |
+| `KEYBOARD_GUIDE_URL` | pinned Keyboard-Guide release deb URL (`CardputerZero/Keyboard-Guide` v1.0.1, `m5cardputerzero-keyboard-guide_1.0.1_m5stack1_arm64.deb`) |
+| `KEYBOARD_GUIDE_SHA256` | pinned SHA256 of the Keyboard-Guide deb; verified for downloads and local overrides |
+| `KEYBOARD_GUIDE_DEB_FILE` | optional local override for the Keyboard-Guide deb (absolute or repo-relative); empty downloads `KEYBOARD_GUIDE_URL`; the file must still match `KEYBOARD_GUIDE_SHA256` |
+| `KEYBOARD_GUIDE_DEVICE` | Q TCA8418 keyboard by-path passed to Keyboard-Guide via `KEYBOARD_GUIDE_KEYBOARD_DEVICE` (`/dev/input/by-path/platform-4a80000.spi-cs-0-platform-4a80000.spi:spidev@0:i2c-event`); LaunchWizard uses it for the first-boot guide and Stage 27 injects it into `keyboard-guide.desktop`'s `Exec` for manual re-launch |
 | `PRODUCT_NAME` | output file prefix |
 | `ZSTD_LEVEL` | 1–19 |
 | `APT_INSTALL_OPTS` | extra `apt-get install` flags |
@@ -232,6 +245,9 @@ default `scons`), `LAUNCHER_JOBS` (parallel build jobs, default `nproc`),
 `config/build.conf` value; the full-build CI matrix uses it for the `yes`/`no`
 runs; when verifying a `no` image locally, pass the same override through
 `sudo env LAUNCHER_MASK_LIGHTDM=no ./tests/verify-launcher.sh`).
+`KEYBOARD_GUIDE_DEB_FILE` may also be exported in the environment (the config
+preserves the override) to use a pre-downloaded Keyboard-Guide deb; the staged
+file must still match `KEYBOARD_GUIDE_SHA256`.
 
 ### Upstream version gotcha
 
@@ -501,10 +517,12 @@ on-device verification commands are in
 
 Stage [27-launcher](stages/27-launcher/run.sh) runs after the driver and EFI
 stages. It installs the CardputerZero APPLaunch launcher (the `launcher`
-repository) as the device UI. Unlike pi-gen, which consumes a prebuilt release
-deb, this pipeline builds the arm64 package from the **pinned launcher commit**
-by default; a prebuilt `.deb` can be used instead for testing or once a
-release contains the required CardputerQ support.
+repository) as the device UI and, in kiosk mode, the CardputerQ first-boot flow
+(LaunchWizard: keyboard guide → account/password setup → APPLaunch handoff,
+plus the pinned Keyboard-Guide release deb). Unlike pi-gen, which consumes a
+prebuilt release deb, this pipeline builds the arm64 package from the **pinned
+launcher commit** by default; a prebuilt `.deb` can be used instead for testing
+or once a release contains the required CardputerQ support.
 
 **Source build (default).** `LAUNCHER_REF` and `LAUNCHER_VERSION` are pinned in
 `config/build.conf`. On the build host,
@@ -520,7 +538,7 @@ launcher SDK downloads its BSP and third-party sources into
 The launcher build needs `scons` plus Python `parse`, `requests`, `tqdm`; set
 `LAUNCHER_SCONS` to the `scons` executable (CI uses a venv). The launcher
 version must match the package `Version` (`LAUNCHER_VERSION` is
-`0.6.111+cpq.e73c6b8`, matching commit `e73c6b8`; bump both together).
+`0.6.112+cpq.2b9281f`, matching commit `2b9281f`; bump both together).
 
 **Prebuilt override.** Set either `LAUNCHER_DEB_FILE` (absolute or relative to
 the repo root) or `LAUNCHER_DEB_URL` + `LAUNCHER_SHA256`; set
@@ -528,6 +546,28 @@ the repo root) or `LAUNCHER_DEB_URL` + `LAUNCHER_SHA256`; set
 sha256. The stage validates `Package: applaunch`, `Architecture: arm64` and the
 version before installing (`LAUNCHER_VERSION` is required for all acquisition
 paths).
+
+**Keyboard-Guide (pinned release deb).** In kiosk mode the stage obtains the
+keyboard tutorial from the pinned `CardputerZero/Keyboard-Guide` v1.0.1 release
+asset (`m5cardputerzero-keyboard-guide_1.0.1_m5stack1_arm64.deb`) instead of
+building it from source. `KEYBOARD_GUIDE_URL` is downloaded on the host and
+verified against `KEYBOARD_GUIDE_SHA256` (cached under
+`work/keyboard-guide-deb/`); `KEYBOARD_GUIDE_DEB_FILE` can point at a local
+copy, which must match the same SHA256. The package name, `arm64`
+architecture and `KEYBOARD_GUIDE_VERSION` are validated before it is staged
+into the chroot as `keyboard-guide.deb`. LaunchWizard's Q keyboard-guide marker
+expects `/usr/share/APPLaunch/bin/M5CardputerZero-Keyboard-Guide` and
+`/usr/share/Keyboard-Guide/audio`; the deb also adds
+`/usr/share/APPLaunch/applications/keyboard-guide.desktop`. Release v1.0.1
+hardcodes CardputerZero's `/dev/input/by-path/platform-3f804000.i2c-event`;
+Q's TCA8418 keyboard is the SPI by-path in `KEYBOARD_GUIDE_DEVICE`, so
+LaunchWizard passes `KEYBOARD_GUIDE_KEYBOARD_DEVICE` for the first-boot guide
+and Stage 27 rewrites the desktop `Exec` to
+`/usr/bin/env KEYBOARD_GUIDE_KEYBOARD_DEVICE=<value> /usr/share/APPLaunch/bin/M5CardputerZero-Keyboard-Guide`
+(`APPLaunch`'s desktop Exec policy allows absolute `/usr/bin/env` and the
+argument has no shell metacharacters; the guide uses its evdev modifier
+fallback on Q). Kiosk mode requires `KEYBOARD_GUIDE_ENABLE=yes`;
+`LAUNCHER_KIOSK=no` skips it.
 
 **Install and startup.** Stage 27 mounts the rootfs and the separate home
 partition (`HOME_PARTITION`, mounted at `/home/arduino/`), then runs
@@ -540,6 +580,11 @@ per-user enable link
 and the launcher's settings (`~/.config/cardputerzero/config.json`) persist on
 `disk-sdcard.img3` rather than being shadowed by the home mount. The stage:
 
+- normalizes the upstream 1001:1001 ownership of `/`, `/etc` and `/usr` to
+  `root:root` (modes preserved; `/home` and user data are never touched). The
+  upstream layout otherwise makes `systemd-tmpfiles` and `urm.service` abort
+  with `Detected unsafe path transition / (owned by 1001) -> /run (owned by
+  root)`; the platform-marker helper is still run in verify mode afterwards;
 - writes `/etc/applaunch/platform` (`cardputerq`, root:root 0644 in a
   root:root 0755 directory) before `dpkg -i`, so the shared package knows it
   is on UNO Q and skips Raspberry Pi ADB migration/first-boot logic;
@@ -601,6 +646,36 @@ and the launcher's settings (`~/.config/cardputerzero/config.json`) persist on
   package ships that unit (the updater that touches `applaunch`). The
   AppStore/apps updater and normal system security updates are left alone;
   the image does not implement `X-APPLaunch-CardputerQ` or OTA;
+- in kiosk mode installs the pinned Keyboard-Guide deb with `dpkg -i` after
+  `applaunch` (validated payload, SHA256 and dependencies `libc6`,
+  `libstdc++6`, `libgcc-s1`, `libpulse0`; the Q image already ships
+  `libpulse0`). A preflight refuses any member already owned by `applaunch`
+  (the deb only adds its binary, `keyboard-guide.desktop` and
+  `/usr/share/Keyboard-Guide/audio`); failures print `dpkg --audit` and
+  dependency status and abort. The stage verifies the binary is executable,
+  the audio directory and desktop file exist, and `applaunch` remains
+  installed and held; it then patches the desktop `Exec` with the Q keyboard
+  node env so manual re-launch from APPLaunch reads the TCA8418 event node;
+- in kiosk mode configures the Q first-boot account: `arduino` (UID 1000) gets
+  the factory password `arduino` through `chpasswd -c SHA512` and its aging is
+  normalized with `chage -d 1 -M 99999 -I -1 -E -1 arduino`. Day 1
+  (1970-01-02) is used instead of the build date because the device clock can
+  be earlier than the build date, and the upstream `sp_lstchg=0` would make
+  `user@1000` PAM fail with `expired password for user arduino (root
+  enforced)`. The installer verifies `passwd -S` reports `P`, `chage -l` does
+  not say the password must be changed, and the shadow fields are a real
+  crypt hash with last-change > 0 and no expiry/inactivity;
+- in kiosk mode installs `/usr/lib/systemd/system/LaunchWizard.service`
+  (root:root 0644, no Plymouth/LightDM dependencies; `After=local-fs.target
+  systemd-user-sessions.service cpq-audio-gpio.service user@1000.service`,
+  `Wants=cpq-audio-gpio.service`, `ExecStart=/usr/share/APPLaunch/bin/LaunchWizard`,
+  `WantedBy=multi-user.target`), enables it through
+  `/etc/systemd/system/multi-user.target.wants/LaunchWizard.service ->
+  /usr/lib/systemd/system/LaunchWizard.service`, and never masks/overrides it
+  in `/etc/systemd/system`. It creates `/var/lib/LaunchWizard` (root:root 0700)
+  with root:root 0600 `run-oobe` and `run-keyboard-guide` markers, removes any
+  stale `rootfs-expansion-attempted`/`account-migration.state`, and never
+  creates Raspberry Pi OOBE markers;
 - leaves Arduino's `adbd` configuration untouched: it preserves `/adb_keys`
   across `dpkg -i` and restores it by copying back the recorded backup, with
   an EXIT trap on failure. The before/after state records type, owner, mode,
@@ -612,25 +687,41 @@ and the launcher's settings (`~/.config/cardputerzero/config.json`) persist on
   `LAUNCHER_SOURCE`, `LAUNCHER_REPO`, `LAUNCHER_COMMIT`, `LAUNCHER_USER`,
   `LAUNCHER_KIOSK`, `LAUNCHER_MASK_LIGHTDM`, `LAUNCHER_PLATFORM`,
   `LAUNCHER_LIGHTDM_STATE`, `LAUNCHER_LIGHTDM_PREMASKED` and
-  `LAUNCHER_ADBD_{BEFORE,AFTER}` / `LAUNCHER_ADB_KEYS_{BEFORE,AFTER}`.
+  `LAUNCHER_ADBD_{BEFORE,AFTER}` / `LAUNCHER_ADB_KEYS_{BEFORE,AFTER}` plus
+  `LAUNCHER_FIRSTBOOT` (`launchwizard`, or `none` with `LAUNCHER_KIOSK=no`)
+  and `LAUNCHER_KEYBOARD_GUIDE_VERSION` (`KEYBOARD_GUIDE_VERSION`, or `none`).
 
 `LAUNCHER_KIOSK=no` installs the package, platform marker, Q groups/rules,
 audio timeout, update lock and user link but leaves LightDM, `default.target`,
 linger and the user-manager ordering untouched; `LAUNCHER_LIGHTDM_STATE` is
-recorded as `unchanged` after comparing against the pre-existing mask state.
+recorded as `unchanged` after comparing against the pre-existing mask state. It
+also skips the LaunchWizard first-boot flow, Keyboard-Guide and the factory
+password/aging setup, and records `LAUNCHER_FIRSTBOOT=none` /
+`LAUNCHER_KEYBOARD_GUIDE_VERSION=none`.
 Switching an existing work image from kiosk to desktop (or vice versa) should
 start from a clean baseline; the `no` switch is not a rollback mechanism.
 
-The launcher's `LaunchWizard` binary and resources are installed by the
-package, but the RPi-specific OOBE service is **not** enabled on UNO Q: there
-is no `LaunchWizard.service` unit/link, no `/var/lib/LaunchWizard` or
-`/var/lib/applaunch` run markers, no `piwiz` autostart, no
-`99-cardputerzero-firstboot.conf`/`50-launchwizard-autologin.conf` LightDM
-autologin configuration and no Raspberry Pi `userconfig` service. The image
-keeps Arduino's existing first-boot/user setup and does not resize partitions.
-Run `tests/verify-launcher.sh` (root) after a build to check the package,
-platform marker, groups/rules, LightDM state, user link, ADB preservation,
-update lock and provenance.
+**Q first-boot flow.** With `LAUNCHER_KIOSK=yes` the device boots into
+`LaunchWizard.service` rather than directly into APPLaunch. The Q-specific flow
+is: the one-shot Keyboard-Guide runs first (consuming `run-keyboard-guide`),
+then LaunchWizard configures the `arduino` account (password; the account name
+stays `arduino`), then hands the display off to APPLaunch (starting/re-enabling
+the UID 1000 user service). LaunchWizard stops APPLaunch before drawing and
+runs after `user@1000.service`, so the user manager is ready for the
+user-scoped stop/start; `Restart=on-failure` with `StartLimitInterval=0`
+matches the handoff exit-code contract. It treats `arduino/arduino` as factory
+state, skips all Zero-only pieces (account migration, desktop/LightDM setup,
+`raspi-config`/rootfs expansion and `piwiz`), and disables its own unit after a
+successful first boot. Keyboard-Guide uses its Q evdev fallback on the TCA8418
+node for both the first-boot run and the patched APPLaunch desktop entry. No
+Raspberry Pi OOBE artifacts are installed: there is
+no `piwiz` autostart, no `99-cardputerzero-firstboot.conf`/
+`50-launchwizard-autologin.conf` LightDM autologin configuration, no
+Raspberry Pi `userconfig` service, and no partition resizing. Run
+`tests/verify-launcher.sh` (root) after a build to check the package, platform
+marker, top-level ownership, groups/rules, LightDM state, user link,
+LaunchWizard unit/markers and Keyboard-Guide, the arduino factory account, ADB
+preservation, update lock and provenance.
 
 When `LAUNCHER_ENABLE` / `CPQ_ENABLE` is not `yes`, `verify-launcher.sh`,
 `verify-driver.sh`, `verify-efi.sh` and `verify-devcfg.sh` fail by default
@@ -744,12 +835,19 @@ ARDUINO_FLASHER_ADDITIONAL_URLS=http://127.0.0.1:8000/info.json \
   stage 27 and verifies it with `tests/verify-launcher.sh`, verifies the ESP
   boot layout with `tests/verify-efi.sh`, verifies the SPI devcfg payload and
   `devcfg_a`/`devcfg_b` mapping with `tests/verify-devcfg.sh`, and writes
-  launcher, driver, EFI, devcfg, LightDM/update-lock/group inventory and
+  launcher, driver, EFI, devcfg, LightDM/update-lock/group, top-level
+  ownership, LaunchWizard/Keyboard-Guide/account first-boot inventory and
   `/tmp` status into
   `size-report-mask-<yes|no>`. Before verification it asserts that stages
   25/26/27/28 actually ran (no `SKIP` marker/`SKIP_STAGES`/disabled stage) and
   that the recorded `LAUNCHER_LIGHTDM_STATE` is `masked` for `yes` and
-  `disabled` for `no`; builds are uploaded as `unoq-image-mask-<yes|no>` and
+  `disabled` for `no`. It also asserts stage 27's ownership-normalization,
+  LaunchWizard first-boot and Keyboard-Guide log lines, and checks the size
+  report for `LAUNCHER_FIRSTBOOT=launchwizard`,
+  `LAUNCHER_KEYBOARD_GUIDE_VERSION`, the LaunchWizard unit ordering/enable
+  link, first-boot markers, Keyboard-Guide version/files, `arduino` shadow
+  aging/`passwd -S`, root-owned `/`, `/etc`, `/usr`, and absent Raspberry Pi
+  OOBE artifacts. Builds are uploaded as `unoq-image-mask-<yes|no>` and
   `build-log-mask-<yes|no>` (retained 7 days). The workflow installs
   `device-tree-compiler` and `dosfstools` for the DTB/ESP checks and the
   aarch64 cross toolchain, `libfreetype-dev`, `libpng-dev`, `unzip` and a
@@ -792,12 +890,18 @@ ARDUINO_FLASHER_ADDITIONAL_URLS=http://127.0.0.1:8000/info.json \
   (see [EFI boot scheme](#efi-boot-scheme)).
 - Stage `27-launcher` modifies the home partition (`disk-sdcard.img3`) to add
   the per-user systemd enable link for `/home/arduino`; in kiosk mode it also
-  disables and (by default) persistently masks LightDM, sets `default.target`
-  to `multi-user.target` in the rootfs, creates the `cpq-network`/`cpq-rfkill`
-  groups and polkit/udev rules, adds the audio GPIO timeout drop-in, holds
-  `applaunch` for the first release and masks `applaunch-updater.service`. It
-  never changes the home or rootfs filesystem UUIDs, never reformats or grows
-  a partition, never disables or rewrites Arduino's `adbd` state (except
-  removing CardputerZero's own hotplug unit), and does not write Raspberry Pi
-  first-boot markers. Real acceptance still requires flashing hardware; see
-  `AGENTS.md` and `docs/design.md`.
+  normalizes `/`, `/etc` and `/usr` to root:root, installs the pinned
+  Keyboard-Guide deb, sets the `arduino` factory password/aging, installs and
+  enables the Q-specific `LaunchWizard.service` with `run-oobe`/
+  `run-keyboard-guide` markers, disables and (by default) persistently masks
+  LightDM, sets `default.target` to `multi-user.target` in the rootfs, creates
+  the `cpq-network`/`cpq-rfkill` groups and polkit/udev rules, adds the audio
+  GPIO timeout drop-in, holds `applaunch` for the first release and masks
+  `applaunch-updater.service`. It never changes the home or rootfs filesystem
+  UUIDs, never reformats or grows a partition, never disables or rewrites
+  Arduino's `adbd` state (except removing CardputerZero's own hotplug unit),
+  and does not write Raspberry Pi OOBE markers (`piwiz`, `99-cardputerzero`,
+  `50-launchwizard`, `userconfig`); the image's first-boot markers are
+  LaunchWizard's own Q markers for the keyboard guide and account setup. Real
+  acceptance still requires flashing hardware; see `AGENTS.md` and
+  `docs/design.md`.

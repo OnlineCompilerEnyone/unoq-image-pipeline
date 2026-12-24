@@ -5,7 +5,9 @@ name: Full build (hosted runner)
 # Stage 25-cardputerzeroq builds and installs the CardputerZeroQ driver
 # stack and merges its EFI DTB; stage 26-efi-boot configures the ESP boot
 # entry; stage 27-launcher cross-builds and installs APPLaunch and applies the
-# Q boot/permission/update policy; stage 28-devcfg installs the SE0-SPI devcfg
+# Q boot/permission/update policy, including the LaunchWizard first-boot flow
+# (keyboard guide -> account/password setup -> APPLaunch handoff) and the
+# pinned Keyboard-Guide deb; stage 28-devcfg installs the SE0-SPI devcfg
 # payload and maps devcfg_a/devcfg_b in the flash rawprogram XML. The matrix
 # runs the whole build once with
 # LAUNCHER_MASK_LIGHTDM=yes (disable + persistent mask) and once with no
@@ -115,7 +117,15 @@ jobs:
           grep -q 'EFI boot configured' build.log
           grep -q 'APPLaunch .* installed' build.log
           grep -q 'CardputerQ devcfg SPI payload installed' build.log
+          set -a
+          . config/build.conf
+          set +a
+          grep -q 'Normalizing ownership of /' build.log
+          grep -q 'LaunchWizard first-boot flow: arduino factory credentials installed (arduino/arduino)' build.log
+          grep -q 'LaunchWizard first-boot flow installed' build.log
+          grep -Fq "Keyboard-Guide ${KEYBOARD_GUIDE_VERSION} installed" build.log
           ! grep -Eq 'skip 27-launcher|skip 28-devcfg|skipping APPLaunch launcher|skipping verification' build.log
+          ! grep -q 'skipping LaunchWizard first-boot flow' build.log
           expected=masked
           if [ "$LAUNCHER_MASK_LIGHTDM" = no ]; then
             expected=disabled
@@ -133,9 +143,10 @@ jobs:
         run: sudo ./tests/verify-driver.sh
 
       # Loop-mounts the rootfs and home partition read-only and checks the
-      # applaunch package, platform marker, Q groups/rules/update lock,
-      # per-user enable link, LightDM state machine result, kiosk startup and
-      # /etc/buildinfo LAUNCHER_* keys.
+      # applaunch package, platform marker, top-level root ownership, Q
+      # groups/rules/update lock, per-user enable link, LightDM state machine
+      # result, kiosk startup, LaunchWizard first-boot unit/markers and
+      # Keyboard-Guide, the arduino factory account, and /etc/buildinfo keys.
       - name: Verify APPLaunch launcher
         # Pass the matrix override explicitly: sudo normally resets env.
         run: sudo env LAUNCHER_MASK_LIGHTDM="$LAUNCHER_MASK_LIGHTDM" ./tests/verify-launcher.sh --require-q-capabilities
@@ -164,6 +175,38 @@ jobs:
           grep -Fq "LAUNCHER_MASK_LIGHTDM=$LAUNCHER_MASK_LIGHTDM" dist/size-report.txt
           grep -Fq 'LAUNCHER_PLATFORM=cardputerq' dist/size-report.txt
           echo "buildinfo LightDM state matches request: $expected"
+
+      - name: Assert LaunchWizard first boot in size report
+        run: |
+          set -a
+          . config/build.conf
+          set +a
+          grep -Fq 'LAUNCHER_FIRSTBOOT=launchwizard' dist/size-report.txt
+          grep -Fq "LAUNCHER_KEYBOARD_GUIDE_VERSION=$KEYBOARD_GUIDE_VERSION" dist/size-report.txt
+          grep -Fq "Keyboard-Guide version: $KEYBOARD_GUIDE_VERSION" dist/size-report.txt
+          grep -Fq 'Keyboard-Guide status: install ok installed' dist/size-report.txt
+          grep -Fq 'Keyboard-Guide file: usr/share/APPLaunch/bin/M5CardputerZero-Keyboard-Guide present' dist/size-report.txt
+          grep -Fq 'Keyboard-Guide file: usr/share/APPLaunch/applications/keyboard-guide.desktop present' dist/size-report.txt
+          grep -Fq 'Keyboard-Guide file: usr/share/Keyboard-Guide/audio present' dist/size-report.txt
+          grep -Fq "Keyboard-Guide desktop Exec: Exec=/usr/bin/env KEYBOARD_GUIDE_KEYBOARD_DEVICE=$KEYBOARD_GUIDE_DEVICE /usr/share/APPLaunch/bin/M5CardputerZero-Keyboard-Guide" dist/size-report.txt
+          grep -Fq 'LaunchWizard unit line: After=local-fs.target systemd-user-sessions.service cpq-audio-gpio.service user@1000.service' dist/size-report.txt
+          grep -Fq 'LaunchWizard unit line: Wants=cpq-audio-gpio.service' dist/size-report.txt
+          grep -Fq 'LaunchWizard unit line: ExecStart=/usr/share/APPLaunch/bin/LaunchWizard' dist/size-report.txt
+          grep -Fq 'LaunchWizard enable: etc/systemd/system/multi-user.target.wants/LaunchWizard.service -> /usr/lib/systemd/system/LaunchWizard.service' dist/size-report.txt
+          grep -Fq 'LaunchWizard mask: absent' dist/size-report.txt
+          grep -Fq 'LaunchWizard marker: var/lib/LaunchWizard/run-oobe present owner=0:0 mode=600' dist/size-report.txt
+          grep -Fq 'LaunchWizard marker: var/lib/LaunchWizard/run-keyboard-guide present owner=0:0 mode=600' dist/size-report.txt
+          grep -Fq 'LaunchWizard marker: var/lib/LaunchWizard/rootfs-expansion-attempted absent' dist/size-report.txt
+          grep -Fq 'LaunchWizard marker: var/lib/LaunchWizard/account-migration.state absent' dist/size-report.txt
+          grep -Fq 'arduino shadow: hash=yes last_change=1' dist/size-report.txt
+          grep -Eq '^passwd -S arduino: arduino P ' dist/size-report.txt
+          ! grep -q 'must be changed' dist/size-report.txt
+          grep -Eq '^top-level: / owner=0:0 ' dist/size-report.txt
+          grep -Eq '^top-level: /etc owner=0:0 ' dist/size-report.txt
+          grep -Eq '^top-level: /usr owner=0:0 ' dist/size-report.txt
+          grep -Fq 'absent  etc/xdg/autostart/piwiz.desktop' dist/size-report.txt
+          grep -Fq 'absent  usr/lib/systemd/system/userconfig.service' dist/size-report.txt
+          echo "LaunchWizard first-boot flow, arduino factory account and Keyboard-Guide verified"
 
       - name: Assert devcfg SPI mapping in size report
         run: |

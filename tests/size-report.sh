@@ -257,13 +257,155 @@ report="$DIST_DIR/size-report.txt"
             -o -name 'applaunch-updater.service' \) -printf '%P -> %l\n' 2>/dev/null |
             sort || true
     fi
-    echo "-- LaunchWizard and Raspberry Pi OOBE markers"
+    echo "-- top-level ownership (/ /etc /usr)"
+    for rel in / /etc /usr; do
+        if [ "$rel" = "/" ]; then
+            owner_path="$MNT/"
+        else
+            owner_path="$MNT$rel"
+        fi
+        if [ -d "$owner_path" ] && [ ! -L "$owner_path" ]; then
+            printf 'top-level: %s owner=%s mode=%s\n' "$rel" \
+                "$(stat -c '%u:%g' "$owner_path" 2>/dev/null || echo '?')" \
+                "$(stat -c '%a' "$owner_path" 2>/dev/null || echo '?')"
+        else
+            printf 'top-level: %s missing-or-symlink\n' "$rel"
+        fi
+    done
+
+    echo "-- LaunchWizard first boot"
+    LW_UNIT="$MNT/usr/lib/systemd/system/LaunchWizard.service"
+    if [ -f "$LW_UNIT" ] && [ ! -L "$LW_UNIT" ]; then
+        printf 'LaunchWizard unit: usr/lib/systemd/system/LaunchWizard.service regular=yes owner=%s mode=%s\n' \
+            "$(stat -c '%u:%g' "$LW_UNIT" 2>/dev/null || echo '?')" \
+            "$(stat -c '%a' "$LW_UNIT" 2>/dev/null || echo '?')"
+        grep -E '^(After|Wants|ExecStart|WantedBy)=' "$LW_UNIT" 2>/dev/null |
+            sed 's/^/LaunchWizard unit line: /' || true
+    else
+        echo "LaunchWizard unit: usr/lib/systemd/system/LaunchWizard.service missing"
+    fi
+    LW_LINK="$MNT/etc/systemd/system/multi-user.target.wants/LaunchWizard.service"
+    if [ -L "$LW_LINK" ]; then
+        printf 'LaunchWizard enable: etc/systemd/system/multi-user.target.wants/LaunchWizard.service -> %s\n' \
+            "$(readlink "$LW_LINK" 2>/dev/null || echo '?')"
+    elif [ -e "$LW_LINK" ]; then
+        echo "LaunchWizard enable: etc/systemd/system/multi-user.target.wants/LaunchWizard.service present-not-symlink"
+    else
+        echo "LaunchWizard enable: absent"
+    fi
+    LW_MASK="$MNT/etc/systemd/system/LaunchWizard.service"
+    if [ -L "$LW_MASK" ]; then
+        printf 'LaunchWizard mask: etc/systemd/system/LaunchWizard.service -> %s\n' \
+            "$(readlink "$LW_MASK" 2>/dev/null || echo '?')"
+    elif [ -e "$LW_MASK" ]; then
+        echo "LaunchWizard mask: etc/systemd/system/LaunchWizard.service present-regular-file"
+    else
+        echo "LaunchWizard mask: absent"
+    fi
+    LW_DIR="$MNT/var/lib/LaunchWizard"
+    if [ -d "$LW_DIR" ] && [ ! -L "$LW_DIR" ]; then
+        printf 'LaunchWizard state dir: var/lib/LaunchWizard owner=%s mode=%s\n' \
+            "$(stat -c '%u:%g' "$LW_DIR" 2>/dev/null || echo '?')" \
+            "$(stat -c '%a' "$LW_DIR" 2>/dev/null || echo '?')"
+    else
+        echo "LaunchWizard state dir: var/lib/LaunchWizard missing"
+    fi
     for rel in \
-        etc/systemd/system/LaunchWizard.service \
-        usr/lib/systemd/system/LaunchWizard.service \
-        etc/systemd/system/multi-user.target.wants/LaunchWizard.service \
         var/lib/LaunchWizard/run-oobe \
         var/lib/LaunchWizard/run-keyboard-guide \
+        var/lib/LaunchWizard/rootfs-expansion-attempted \
+        var/lib/LaunchWizard/account-migration.state; do
+        if [ -e "$MNT/$rel" ] || [ -L "$MNT/$rel" ]; then
+            printf 'LaunchWizard marker: %s present owner=%s mode=%s\n' "$rel" \
+                "$(stat -c '%u:%g' "$MNT/$rel" 2>/dev/null || echo '?')" \
+                "$(stat -c '%a' "$MNT/$rel" 2>/dev/null || echo '?')"
+        else
+            printf 'LaunchWizard marker: %s absent\n' "$rel"
+        fi
+    done
+    if [ -f "$MNT/etc/buildinfo" ]; then
+        grep -E '^LAUNCHER_(FIRSTBOOT|KEYBOARD_GUIDE_VERSION)=' \
+            "$MNT/etc/buildinfo" 2>/dev/null | sort || true
+    else
+        echo "missing /etc/buildinfo (first-boot keys)"
+    fi
+
+    echo "-- Keyboard-Guide"
+    KG_VERSION=""
+    KG_STATUS=""
+    if [ -f "$MNT/var/lib/dpkg/status" ]; then
+        KG_STANZA="$(awk 'BEGIN { RS = "" } index($0, "Package: m5cardputerzero-keyboard-guide\n") == 1 { print; exit }' "$MNT/var/lib/dpkg/status" 2>/dev/null || true)"
+        if [ -n "$KG_STANZA" ]; then
+            KG_VERSION="$(printf '%s\n' "$KG_STANZA" | awk '$1 == "Version:" { print $2; exit }')"
+            KG_STATUS="$(printf '%s\n' "$KG_STANZA" | awk '/^Status: / { sub(/^Status: /, ""); print; exit }')"
+        fi
+    fi
+    printf 'Keyboard-Guide version: %s\n' "${KG_VERSION:-missing}"
+    printf 'Keyboard-Guide status: %s\n' "${KG_STATUS:-missing}"
+    for rel in \
+        usr/share/APPLaunch/bin/M5CardputerZero-Keyboard-Guide \
+        usr/share/APPLaunch/applications/keyboard-guide.desktop \
+        usr/share/Keyboard-Guide/audio; do
+        if [ -e "$MNT/$rel" ] && [ ! -L "$MNT/$rel" ]; then
+            printf 'Keyboard-Guide file: %s present owner=%s mode=%s\n' "$rel" \
+                "$(stat -c '%u:%g' "$MNT/$rel" 2>/dev/null || echo '?')" \
+                "$(stat -c '%a' "$MNT/$rel" 2>/dev/null || echo '?')"
+        elif [ -L "$MNT/$rel" ]; then
+            printf 'Keyboard-Guide file: %s symlink\n' "$rel"
+        else
+            printf 'Keyboard-Guide file: %s missing\n' "$rel"
+        fi
+    done
+    KBD_GUIDE_DESKTOP="$MNT/usr/share/APPLaunch/applications/keyboard-guide.desktop"
+    printf 'Keyboard-Guide desktop Exec: %s\n' \
+        "$(grep -m1 '^Exec=' "$KBD_GUIDE_DESKTOP" 2>/dev/null || echo '?')"
+
+    echo "-- Q factory account"
+    if [ -f "$MNT/etc/passwd" ]; then
+        ACCT_LINE="$(awk -F: '$1 == "arduino" { print "uid=" $3 " gid=" $4 " home=" $6 " shell=" $7; exit }' "$MNT/etc/passwd" 2>/dev/null || true)"
+        if [ -n "$ACCT_LINE" ]; then
+            printf 'arduino passwd: %s\n' "$ACCT_LINE"
+        else
+            echo "arduino passwd: missing"
+        fi
+    else
+        echo "arduino passwd: /etc/passwd missing"
+    fi
+    if [ -f "$MNT/etc/shadow" ] && [ ! -L "$MNT/etc/shadow" ]; then
+        SHADOW_LINE="$(awk -F: '$1 == "arduino" { print; exit }' "$MNT/etc/shadow" 2>/dev/null || true)"
+        if [ -n "$SHADOW_LINE" ]; then
+            SH_HASH="" SH_LAST="" SH_MIN="" SH_MAX="" SH_WARN="" SH_INACT="" SH_EXPIRE=""
+            IFS=: read -r _ SH_HASH SH_LAST SH_MIN SH_MAX SH_WARN SH_INACT SH_EXPIRE <<<"$SHADOW_LINE" || true
+            case "$SH_HASH" in
+                '$'*) SH_HASH_FLAG=yes ;;
+                *) SH_HASH_FLAG=no ;;
+            esac
+            case "$SH_INACT" in '' | -1) SH_INACT=never ;; esac
+            case "$SH_EXPIRE" in '' | -1) SH_EXPIRE=never ;; esac
+            printf 'arduino shadow: hash=%s last_change=%s min=%s max=%s warn=%s inactive=%s expire=%s\n' \
+                "$SH_HASH_FLAG" "${SH_LAST:-?}" "${SH_MIN:-?}" "${SH_MAX:-?}" "${SH_WARN:-?}" \
+                "$SH_INACT" "$SH_EXPIRE"
+        else
+            echo "arduino shadow: missing"
+        fi
+    else
+        echo "arduino shadow: /etc/shadow missing"
+    fi
+    if command -v passwd >/dev/null 2>&1; then
+        printf 'passwd -S arduino: %s\n' \
+            "$(LC_ALL=C passwd -R "$MNT" -S arduino 2>&1 | tr '\n' ' ' || true)"
+    else
+        echo "passwd -S arduino: unavailable"
+    fi
+    if command -v chage >/dev/null 2>&1; then
+        echo "chage -l arduino:"
+        LC_ALL=C chage -R "$MNT" -l arduino 2>&1 | sed 's/^/  /' || true
+    else
+        echo "chage -l arduino: unavailable"
+    fi
+
+    echo "-- Raspberry Pi OOBE markers"
+    for rel in \
         var/lib/applaunch/run-oobe \
         etc/xdg/autostart/piwiz.desktop \
         etc/lightdm/lightdm.conf.d/99-cardputerzero-firstboot.conf \
