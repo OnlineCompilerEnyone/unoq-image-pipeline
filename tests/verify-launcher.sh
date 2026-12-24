@@ -1060,7 +1060,7 @@ fi
 # --- /tmp -------------------------------------------------------------------
 
 echo "==> /tmp and staging leftovers"
-run_helper_verify "$STAGING_HELPER" check --root "$MNT"
+run_helper_verify "$STAGING_HELPER" --root "$MNT"
 
 # --- Summary ----------------------------------------------------------------
 
