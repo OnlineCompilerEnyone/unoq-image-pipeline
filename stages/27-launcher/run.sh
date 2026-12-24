@@ -81,7 +81,7 @@ for helper in \
     "$REPO_ROOT/lib/buildinfo.sh" \
     "$STAGE_DIR/files/10-cardputerzeroq-backlight.rules" \
     "$STAGE_DIR/files/49-cpq-network.rules" \
-    "$STAGE_DIR/files/70-cardputerq-rfkill.rules" \
+    "$STAGE_DIR/files/99-cardputerq-rfkill.rules" \
     "$STAGE_DIR/files/applaunch-power.conf" \
     "$STAGE_DIR/files/40-cpq-timeout.conf"; do
     [ -f "$helper" ] || die "missing stage 27 input: $helper"
@@ -328,7 +328,7 @@ done
 for f in \
     10-cardputerzeroq-backlight.rules \
     49-cpq-network.rules \
-    70-cardputerq-rfkill.rules \
+    99-cardputerq-rfkill.rules \
     applaunch-power.conf \
     40-cpq-timeout.conf; do
     "${SUDO[@]}" install -m 0644 "$STAGE_DIR/files/$f" "$STAGE_TMP_HOST/files/$f"

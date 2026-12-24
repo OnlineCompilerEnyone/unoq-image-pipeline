@@ -165,7 +165,7 @@ report="$DIST_DIR/size-report.txt"
         etc/systemd/system/user@1000.service.d/10-cardputerzeroq.conf \
         etc/systemd/system/cpq-audio-gpio.service.d/40-cpq-timeout.conf \
         etc/udev/rules.d/10-cardputerzeroq-backlight.rules \
-        etc/udev/rules.d/70-cardputerq-rfkill.rules \
+        etc/udev/rules.d/99-cardputerq-rfkill.rules \
         etc/polkit-1/rules.d/49-cpq-network.rules \
         etc/tmpfiles.d/applaunch-power.conf \
         etc/applaunch/platform \

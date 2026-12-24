@@ -272,7 +272,7 @@ launcher fetch/SDK download unless a prebuilt package is configured.
     `gpiod` groups (do not add unrelated groups), installs
     `/etc/polkit-1/rules.d/49-cpq-network.rules` (the four NetworkManager
     actions for `cpq-network`) and
-    `/etc/udev/rules.d/70-cardputerq-rfkill.rules` (`/dev/rfkill` group
+    `/etc/udev/rules.d/99-cardputerq-rfkill.rules` (`/dev/rfkill` group
     `cpq-rfkill`, mode 0660), and adds the
     `cpq-audio-gpio.service.d/40-cpq-timeout.conf` (`TimeoutStartSec=30s`)
     drop-in plus `user@1000` `After`/`Wants` ordering. Do not grant broad
@@ -497,7 +497,7 @@ launcher fetch/SDK download unless a prebuilt package is configured.
   groups containing only `arduino`; the launcher user is also in upstream
   `audio`, `video`, `input` and `gpiod`. `/etc/polkit-1/rules.d/49-cpq-network.rules`
   grants only the four NetworkManager actions to `cpq-network`;
-  `/etc/udev/rules.d/70-cardputerq-rfkill.rules` sets `/dev/rfkill` to
+  `/etc/udev/rules.d/99-cardputerq-rfkill.rules` sets `/dev/rfkill` to
   `cpq-rfkill` 0660. `verify-launcher.sh` scans `/etc`, `/run` and vendor
   (`/usr/lib`) udev rules: an earlier rfkill rule (e.g. Debian's
   `50-udev-default.rules` MODE 0664) is reported as overridden, while a later

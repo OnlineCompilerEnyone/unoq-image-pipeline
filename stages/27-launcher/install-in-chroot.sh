@@ -58,7 +58,7 @@ for rel in \
     platform-marker.sh \
     files/10-cardputerzeroq-backlight.rules \
     files/49-cpq-network.rules \
-    files/70-cardputerq-rfkill.rules \
+    files/99-cardputerq-rfkill.rules \
     files/applaunch-power.conf \
     files/40-cpq-timeout.conf; do
     [ -f "$HELPERS/$rel" ] || fail "missing staged helper/file: $HELPERS/$rel"
@@ -455,8 +455,8 @@ say "Installing udev, polkit, tmpfiles and audio timeout files"
 ensure_dir /etc/udev/rules.d 0755
 install_managed_file "$HELPERS/files/10-cardputerzeroq-backlight.rules" \
     /etc/udev/rules.d/10-cardputerzeroq-backlight.rules 0644
-install_managed_file "$HELPERS/files/70-cardputerq-rfkill.rules" \
-    /etc/udev/rules.d/70-cardputerq-rfkill.rules 0644
+install_managed_file "$HELPERS/files/99-cardputerq-rfkill.rules" \
+    /etc/udev/rules.d/99-cardputerq-rfkill.rules 0644
 ensure_dir /etc/polkit-1 0755
 ensure_dir /etc/polkit-1/rules.d 0755
 install_managed_file "$HELPERS/files/49-cpq-network.rules" \

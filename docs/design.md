@@ -166,7 +166,7 @@ update lock while leaving Arduino's `adbd` configuration intact.
     the launcher user is in the upstream `audio`, `video`, `input` and
     `gpiod` groups, and installs `/etc/polkit-1/rules.d/49-cpq-network.rules`
     (four NetworkManager actions for `cpq-network`) and
-    `/etc/udev/rules.d/70-cardputerq-rfkill.rules` (`/dev/rfkill`, group
+    `/etc/udev/rules.d/99-cardputerq-rfkill.rules` (`/dev/rfkill`, group
     `cpq-rfkill`, mode 0660). Verification scans `/etc`, `/run` and vendor
     udev rule directories and fails on a later rule that would override the
     rfkill GROUP/MODE, while reporting earlier overridden rules. It adds the
@@ -589,7 +589,7 @@ changed by the image build.)
   unrelated groups;
 - installs `/etc/polkit-1/rules.d/49-cpq-network.rules` (four NetworkManager
   actions for `cpq-network`) and
-  `/etc/udev/rules.d/70-cardputerq-rfkill.rules` (`/dev/rfkill` group
+  `/etc/udev/rules.d/99-cardputerq-rfkill.rules` (`/dev/rfkill` group
   `cpq-rfkill`, mode 0660), plus the existing backlight rule and
   `applaunch-power.conf` tmpfiles override (root:root 0644);
 - installs `/etc/systemd/system/cpq-audio-gpio.service.d/40-cpq-timeout.conf`

@@ -26,6 +26,7 @@ usage:
   staging.sh prepare --root ROOT
   staging.sh cleanup --root ROOT --dir HOST_STAGING_DIR
   staging.sh check   --root ROOT
+  staging.sh verify  --root ROOT   (alias of check)
 EOF
     exit 2
 }
@@ -219,5 +220,5 @@ do_check() {
 case "$MODE" in
     prepare) do_prepare ;;
     cleanup) do_cleanup ;;
-    check) do_check ;;
+    check | verify) do_check ;;
 esac

@@ -530,7 +530,7 @@ and the launcher's settings (`~/.config/cardputerzero/config.json`) persist on
   `cpq-rfkill` (only the launcher user is added), ensures the launcher user
   is in the upstream `audio`, `video`, `input` and `gpiod` groups, installs
   `/etc/polkit-1/rules.d/49-cpq-network.rules` (the four NetworkManager
-  actions for `cpq-network`) and `/etc/udev/rules.d/70-cardputerq-rfkill.rules`
+  actions for `cpq-network`) and `/etc/udev/rules.d/99-cardputerq-rfkill.rules`
   (`/dev/rfkill` group `cpq-rfkill` mode 0660);
 - orders `user@1000.service` after `local-fs.target` and
   `cpq-audio-gpio.service` (`After` and `Wants`), and adds the

@@ -508,17 +508,17 @@ for needle in \
     'org.freedesktop.NetworkManager.enable-disable-wifi'; do
     check_contains "etc/polkit-1/rules.d/49-cpq-network.rules" "$needle"
 done
-check_managed_file "etc/udev/rules.d/70-cardputerq-rfkill.rules" "644"
-check_contains "etc/udev/rules.d/70-cardputerq-rfkill.rules" 'SUBSYSTEM=="misc"'
-check_contains "etc/udev/rules.d/70-cardputerq-rfkill.rules" 'KERNEL=="rfkill"'
-check_contains "etc/udev/rules.d/70-cardputerq-rfkill.rules" 'GROUP="cpq-rfkill"'
-check_contains "etc/udev/rules.d/70-cardputerq-rfkill.rules" 'MODE="0660"'
+check_managed_file "etc/udev/rules.d/99-cardputerq-rfkill.rules" "644"
+check_contains "etc/udev/rules.d/99-cardputerq-rfkill.rules" 'SUBSYSTEM=="misc"'
+check_contains "etc/udev/rules.d/99-cardputerq-rfkill.rules" 'KERNEL=="rfkill"'
+check_contains "etc/udev/rules.d/99-cardputerq-rfkill.rules" 'GROUP="cpq-rfkill"'
+check_contains "etc/udev/rules.d/99-cardputerq-rfkill.rules" 'MODE="0660"'
 # Check effective udev rule ordering across /etc, /run and vendor dirs. udev
 # sorts rules by filename across these directories (same basename: /etc wins
 # over /run, which wins over /usr/lib). A rule after ours that sets GROUP/MODE
 # for rfkill would override cpq-rfkill 0660, so it is a verification failure;
 # earlier rules are overridden by ours and are only reported.
-OUR_RULE_NAME="70-cardputerq-rfkill.rules"
+OUR_RULE_NAME="99-cardputerq-rfkill.rules"
 udev_rule_matches() {
     awk '
         /^[[:space:]]*#/ { next }
