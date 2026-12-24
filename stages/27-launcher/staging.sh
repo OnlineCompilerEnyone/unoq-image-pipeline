@@ -33,7 +33,7 @@ EOF
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        prepare | cleanup | check)
+        prepare | cleanup | check | verify)
             [ -z "$MODE" ] || usage
             MODE="$1"
             shift
