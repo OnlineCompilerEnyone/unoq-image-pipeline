@@ -5,11 +5,13 @@ name: Full build (hosted runner)
 # Stage 25-cardputerzeroq builds and installs the CardputerZeroQ driver
 # stack and merges its EFI DTB; stage 26-efi-boot configures the ESP boot
 # entry; stage 27-launcher cross-builds and installs APPLaunch and applies the
-# Q boot/permission/update policy. The matrix runs the whole build once with
+# Q boot/permission/update policy; stage 28-devcfg installs the SE0-SPI devcfg
+# payload and maps devcfg_a/devcfg_b in the flash rawprogram XML. The matrix
+# runs the whole build once with
 # LAUNCHER_MASK_LIGHTDM=yes (disable + persistent mask) and once with no
-# (disable only), asserting that stages 25/26/27 actually ran (never a SKIP)
+# (disable only), asserting that stages 25/26/27/28 actually ran (never a SKIP)
 # and that the expected LightDM state was produced. verify-driver.sh,
-# verify-launcher.sh and verify-efi.sh check each result.
+# verify-launcher.sh, verify-efi.sh and verify-devcfg.sh check each result.
 on:
   workflow_dispatch:
   push:
@@ -102,21 +104,24 @@ jobs:
           test ! -e stages/25-cardputerzeroq/SKIP
           test ! -e stages/26-efi-boot/SKIP
           test ! -e stages/27-launcher/SKIP
+          test ! -e stages/28-devcfg/SKIP
           grep -Eq '^CPQ_ENABLE="?yes"?$' config/build.conf
           grep -Eq '^LAUNCHER_ENABLE="?yes"?$' config/build.conf
           grep -q '^==> 25-cardputerzeroq$' build.log
           grep -q '^==> 26-efi-boot$' build.log
           grep -q '^==> 27-launcher$' build.log
+          grep -q '^==> 28-devcfg$' build.log
           grep -q 'CardputerZeroQ drivers installed' build.log
           grep -q 'EFI boot configured' build.log
           grep -q 'APPLaunch .* installed' build.log
-          ! grep -Eq 'skip 27-launcher|skipping APPLaunch launcher|skipping verification' build.log
+          grep -q 'CardputerQ devcfg SPI payload installed' build.log
+          ! grep -Eq 'skip 27-launcher|skip 28-devcfg|skipping APPLaunch launcher|skipping verification' build.log
           expected=masked
           if [ "$LAUNCHER_MASK_LIGHTDM" = no ]; then
             expected=disabled
           fi
           grep -Fq "[launcher-chroot] LightDM state: $expected" build.log
-          echo "stage 25/26/27 executed; LightDM state: $expected"
+          echo "stage 25/26/27/28 executed; LightDM state: $expected"
 
       - name: Verify image
         run: ./tests/verify-image.sh
@@ -141,6 +146,11 @@ jobs:
       - name: Verify EFI boot layout
         run: sudo ./tests/verify-efi.sh
 
+      # Checks the extracted flash/ payload: devcfg_SPI.mbn sha256, devcfg_a/
+      # devcfg_b mappings in rawprogram*.xml and untouched stock devcfg.mbn.
+      - name: Verify CardputerQ SPI devcfg
+        run: ./tests/verify-devcfg.sh
+
       - name: Image size report
         run: sudo ./tests/size-report.sh
 
@@ -154,6 +164,16 @@ jobs:
           grep -Fq "LAUNCHER_MASK_LIGHTDM=$LAUNCHER_MASK_LIGHTDM" dist/size-report.txt
           grep -Fq 'LAUNCHER_PLATFORM=cardputerq' dist/size-report.txt
           echo "buildinfo LightDM state matches request: $expected"
+
+      - name: Assert devcfg SPI mapping in size report
+        run: |
+          set -a
+          . config/build.conf
+          set +a
+          grep -Fq "flash/devcfg_SPI.mbn sha256=$CPQ_DEVCFG_SPI_SHA256" dist/size-report.txt
+          grep -Fq 'filename=devcfg_SPI.mbn label=devcfg_a' dist/size-report.txt
+          grep -Fq 'filename=devcfg_SPI.mbn label=devcfg_b' dist/size-report.txt
+          echo "devcfg_a/devcfg_b mapped to the pinned SPI payload"
 
       - name: Show result
         run: |

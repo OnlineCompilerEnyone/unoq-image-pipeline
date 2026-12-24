@@ -37,6 +37,7 @@ Stages:
   25-cardputerzeroq  Build and install the CardputerZeroQ drivers
   26-efi-boot    Configure systemd-boot: CardputerZeroQ DTB default, stock fallback
   27-launcher    Build/fetch APPLaunch, LightDM disable/mask, Q kiosk policy
+  28-devcfg      Install SPI devcfg payload; map devcfg_a/b in flash rawprogram XML
   30-clean       Remove machine-specific state, fsck the image
   40-repack      Rebuild the tar.zst in the upstream layout
   50-publish     Emit info.json and checksums

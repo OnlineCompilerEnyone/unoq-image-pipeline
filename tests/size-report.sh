@@ -124,6 +124,28 @@ report="$DIST_DIR/size-report.txt"
     find "$MNT/boot/firmware/overlays" -maxdepth 1 -type f -name '*.dtbo' \
         -printf '%f\n' 2>/dev/null | sort || true
 
+    echo "-- flash devcfg / programming XML"
+    FLASH_DIR="$(dirname "$img")/flash"
+    if [ -d "$FLASH_DIR" ]; then
+        for f in devcfg.mbn devcfg_SPI.mbn; do
+            if [ -f "$FLASH_DIR/$f" ]; then
+                printf 'present %8s  flash/%s sha256=%s\n' \
+                    "$(stat -c '%s' "$FLASH_DIR/$f" 2>/dev/null || echo '?')" \
+                    "$f" "$(sha256sum "$FLASH_DIR/$f" 2>/dev/null | awk '{print $1}')"
+            else
+                echo "missing flash/$f"
+            fi
+        done
+        for xml in "$FLASH_DIR"/rawprogram*.xml; do
+            [ -f "$xml" ] || continue
+            echo "rawprogram: $(basename "$xml")"
+            grep -E 'label="devcfg_(a|b)"' "$xml" 2>/dev/null |
+                sed -E 's/.*filename="([^"]+)".*label="([^"]+)".*/filename=\1 label=\2/' || true
+        done
+    else
+        echo "missing flash directory: $FLASH_DIR"
+    fi
+
     echo "-- userspace files"
     for rel in \
         etc/systemd/system/cpq-audio-gpio.service \

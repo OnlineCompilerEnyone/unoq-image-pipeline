@@ -56,6 +56,15 @@ if [ -n "${HOME_PARTITION:-}" ]; then
             exit 1
         }
 fi
+if [ "${CPQ_ENABLE:-yes}" = "yes" ]; then
+    for flash_file in flash/devcfg.mbn flash/devcfg_SPI.mbn flash/rawprogram0.xml; do
+        grep -q "/${flash_file}$" "$listing" ||
+            {
+                echo "CardputerQ flash payload missing from archive: $flash_file" >&2
+                exit 1
+            }
+    done
+fi
 echo "ok"
 
 if [ -f "$(dirname "$ARTIFACT")/info.json" ]; then

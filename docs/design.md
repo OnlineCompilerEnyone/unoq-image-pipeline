@@ -6,7 +6,10 @@ Produce a product-specific UNO Q image while keeping the vendor bootloader,
 kernel, stock DTB, boot entries and partition layout. The pipeline modifies
 the ext4 root filesystem (`disk-sdcard.img2`), the FAT32 ESP
 (`disk-sdcard.img1`) and the ext4 home partition (`disk-sdcard.img3`) for the
-launcher's per-user enable link.
+launcher's per-user enable link. It also updates the flash-programming
+payload for `devcfg_a`/`devcfg_b` so SE0 (QUP0) boots in SPI mode for the
+M5IO-HUB; stock `flash/devcfg.mbn`, `boot.img`, `qupfw` and all other vendor
+firmware files remain unchanged.
 
 On top of that, the image carries the CardputerZeroQ driver stack (stage
 `25-cardputerzeroq`): kernel modules built against the image's own kernel,
@@ -20,16 +23,23 @@ configures the UNO Q no-desktop startup path (platform marker, user service on
 UID 1000, linger, LightDM disabled and by default persistently masked,
 `multi-user.target`), Q wireless/audio permissions and the first-release
 update lock while leaving Arduino's `adbd` configuration intact.
+Stage `28-devcfg` installs Arduino's `devcfg_SPI.mbn` into the upstream
+`flash/` set and maps `devcfg_a`/`devcfg_b` to it in `rawprogram*.xml`, so
+the flasher programs the SPI devcfg required by the CardputerQ M5IO-HUB.
 
 ## Non-goals
 
-- Rebuilding the kernel, U-Boot, ABL, firehose binaries or QDL XML.
+- Rebuilding the kernel, U-Boot, ABL, firehose binaries or QDL XML (stage 28
+  only replaces the devcfg programming payload; it does not regenerate
+  `boot.img`, `qupfw` or the QDL XML structure).
 - Supporting arbitrary boards. `BOARD` is an exact match in `info.json`.
 - Producing a rootfs smaller than the upstream partition. Shrinking or growing
   the partition requires updating the QDL partition definition too.
 - Full OTA/A-B update design. That is a separate layer (RAUC, SWUpdate,
   Mender, or Arduino's own updater).
-- Replacing the vendor bootloader, kernel, stock DTB or stock boot entries.
+- Replacing the vendor bootloader, kernel, stock DTB or stock boot entries
+  (the devcfg `devcfg_a`/`devcfg_b` programming mapping is the sole vendor
+  firmware change; the stock `flash/devcfg.mbn` stays in the archive).
   Stage 26 only adds a new DTB file and a new systemd-boot entry and switches
   `loader.conf` default/timeout; the stock scheme remains as the fallback.
 - MCU firmware (App/IAP/OTA images) and the spidev boot mode; upstream's
@@ -63,7 +73,11 @@ update lock while leaving Arduino's `adbd` configuration intact.
    image.
 2. **The tar layout is stable.** `40-repack` tars the top-level entries of the
    extracted upstream tree, preserving the original directory name and the
-   `disk-sdcard.img2` file name. `arduino-flasher-cli` accepts the result.
+   `disk-sdcard.img2` file name. `arduino-flasher-cli` accepts the result. The
+   `flash/` directory keeps its upstream file names and gains only
+   `devcfg_SPI.mbn`; `rawprogram0.xml` (and `rawprogram0.nouser.xml` when
+   present) changes only the `filename` attribute on the `devcfg_a`/`devcfg_b`
+   entries.
 3. **No machine identity leaks.** `/etc/machine-id` is emptied, SSH host keys
    are removed and regenerated before `ssh.service`, logs and apt caches are
    removed.
@@ -78,13 +92,20 @@ update lock while leaving Arduino's `adbd` configuration intact.
    `LAUNCHER_PLATFORM`, `LAUNCHER_LIGHTDM_STATE`,
    `LAUNCHER_LIGHTDM_PREMASKED` and the ADB preservation keys
    (`LAUNCHER_ADBD_*`, `LAUNCHER_ADB_KEYS_*`). Keys owned by a stage are
-   replaced, never duplicated; the verifiers reject duplicate keys.
+   replaced, never duplicated; the verifiers reject duplicate keys. Stage 28
+   records the devcfg pin and flash path in `work/devcfg.env`; the artifact's
+   flash payload and the mapping are verified by `tests/verify-devcfg.sh`,
+   `tests/size-report.sh` and the full-build assertions rather than
+   `/etc/buildinfo` (the stage is root-free and does not mount the rootfs).
 5. **Pinned inputs.** `UPSTREAM_VERSION` + `UPSTREAM_SHA256` are checked
    against `info.json`; a mismatch fails the build. `CPQ_REF` pins the
    CardputerZeroQ driver source on `m5stack-linux-dtoverlays` `main`; bump it
    together with a verified build after checking `git ls-remote <url> main`.
    Local backports live in `stages/25-cardputerzeroq/patches/` and are
    recorded as `CPQ_PATCHES`.
+   `CPQ_DEVCFG_SPI_SHA256` pins the Arduino `devcfg_SPI.mbn` payload; stage 28
+   refuses to install an asset whose SHA256 differs and the verifier reports
+   the same pin.
    The launcher defaults to building a pinned `LAUNCHER_REF` at
    `LAUNCHER_VERSION`; a prebuilt override requires a sha256 for URLs and the
    package `Version` must match `LAUNCHER_VERSION`.
@@ -98,7 +119,8 @@ update lock while leaving Arduino's `adbd` configuration intact.
    `kmod`: depmod/modinfo/modprobe are runtime tools, so `kmod` stays if the
    stage installed it. The image keeps no compiler or kernel headers from
    the driver build.
-8. **Vendor bootloader, kernel, stock DTB and stock entries stay untouched.**
+8. **Vendor bootloader, kernel, stock DTB and stock entries stay untouched**
+   (except the devcfg programming payload below).
    The pipeline never replaces `systemd-bootaa64.efi`, the boot kernel or the
    stock DTB (`/dtb/qcom/qrb2210-arduino-imola.dtb` and its overlays), and
    never edits the stock entries under `/loader/entries/`. Stage 26 only adds
@@ -106,6 +128,9 @@ update lock while leaving Arduino's `adbd` configuration intact.
    `/loader/entries/cardputerzeroq.conf`, switches `loader.conf` to that
    entry with `CPQ_EFI_TIMEOUT`, and installs `cardputerzeroq-boot-mode`. It
    never regenerates U-Boot `boot.img` or changes the partition layout.
+   Stage 28 only adds `flash/devcfg_SPI.mbn` and maps `devcfg_a`/`devcfg_b` to
+   it; stock `flash/devcfg.mbn`, `boot.img`, `qupfw` and all other flash files
+   stay unchanged.
 9. **Merged DTB comes from the image's own DTB.** Stage 25 merges the boot
    kernel's `/usr/lib/linux-image-<kver>/qcom/qrb2210-arduino-imola.dtb` with
    `qrb2210-arduino-imola-video_sound-usbc.dtbo`, `cardputerq-overlay.dtbo`
@@ -187,11 +212,12 @@ update lock while leaving Arduino's `adbd` configuration intact.
 - `work/upstream.env`: `VERSION`, `URL`, `SHA256`, `KERNEL`, `OS`, `BOARD`,
   `TARBALL`
 - `work/image.env`: `EXTRACT_DIR`, `EXTRACT_TOP`, `ROOTFS_IMG`, `ROOTFS_UUID`
+- `work/devcfg.env`: `DEVCFG_SPI_FILE`, `DEVCFG_SPI_SHA256`, `DEVCFG_FLASH_DIR`
 - `work/artifact.env`: `ARTIFACT`, `ARTIFACT_SHA256`, `VERSION`
 
 Stages run in sorted order: `00-fetch` → `10-extract` → `20-customize` →
-`25-cardputerzeroq` → `26-efi-boot` → `27-launcher` → `30-clean` →
-`40-repack` → `50-publish`.
+`25-cardputerzeroq` → `26-efi-boot` → `27-launcher` → `28-devcfg` →
+`30-clean` → `40-repack` → `50-publish`.
 
 `25-cardputerzeroq` uses `lib/chroot.sh` for the mount/chroot lifecycle. It
 sources the helpers, loop-mounts the rootfs, binds `/dev`, `/dev/pts`,
@@ -239,6 +265,17 @@ leaves no new state file; `LAUNCHER_ENABLE=no` skips it. It is rerunnable with
 `--only 27-launcher` once earlier state exists. The stage does not create new
 static state for later stages; its output is the modified rootfs, the home
 partition and the buildinfo lines.
+
+`28-devcfg` is host-side and root-free. It locates the upstream
+`$(dirname "$ROOTFS_IMG")/flash` directory, checks the pinned devcfg asset
+SHA256, copies it to `flash/devcfg_SPI.mbn`, rewrites the
+`filename` attribute of the `devcfg_a`/`devcfg_b` `<program>` entries in
+`flash/rawprogram*.xml` (the current image has `rawprogram0.xml`; older
+layouts also have `rawprogram0.nouser.xml`), and writes `work/devcfg.env`.
+It leaves stock `flash/devcfg.mbn` and every other flash file untouched.
+`40-repack` includes the modified `flash/` directory in the artifact.
+`CPQ_ENABLE=no` skips it; it is rerunnable with `--only 28-devcfg` once
+`work/image.env` exists and is idempotent.
 
 Stages are individually rerunnable as long as the state files exist. The
 directories `work/`, `cache/` and `dist/` are git-ignored.
@@ -479,6 +516,53 @@ and the driver entry is derived from that kernel's stock entry. Bumping
 re-checking the DTB/overlay paths and rebuilding the merged DTB and entry;
 stage 26 fails fast if the stock boot-kernel entry is missing.
 
+## SE0 SPI devcfg stage (28-devcfg)
+
+The QRB2210 QUP0 serial engine (`SE0`, `4a80000`) is shared between I2C and
+SPI. The stock Arduino UNO Q `devcfg` programs it as **I2C** before Linux
+boots; the CardputerQ M5IO-HUB is wired as **SPI**, so with the stock devcfg
+the kernel reports:
+
+```
+geni_spi 4a80000.spi: Invalid proto 3
+geni_spi 4a80000.spi: probe with driver geni_spi failed with error -22
+```
+
+The M5IO-HUB core and its GPIO/backlight/I2C/SPI/UART/IR children then never
+probe, the TCA8418 keypad is absent and `cpq-audio-gpio.service` fails with
+`MIC_EN line not found (m5io-hub-gpio not registered?)`. The device still
+boots to a shell, `/dev/fb0`/DRM and APPLaunch come up, but the panel stays
+dark (no backlight) and APPLaunch logs `No keyboard device found`.
+
+The QUP firmware and devcfg are vendor-signed; Linux cannot reprogram SE0 at
+runtime. Arduino's supported fix (issue `arduino/arduino-deb-images#16`) is
+to replace the `devcfg_a`/`devcfg_b` programming payload with the supplied
+`devcfg_SPI.mbn`. The pipeline keeps the upstream tar layout and boot flow
+and changes only the flash-programming inputs:
+
+- `stages/28-devcfg/files/devcfg_SPI.mbn` is pinned by
+  `CPQ_DEVCFG_SPI_SHA256`
+  (`1fc502a99c7478f74b53496f3efe6bd6a50f0951bde670c741e1df9bb5b85c5d`).
+  `run.sh` installs it as `flash/devcfg_SPI.mbn`.
+- `apply-devcfg.py` rewrites only the `filename` attribute of the
+  `devcfg_a`/`devcfg_b` `<program>` entries in `flash/rawprogram*.xml`
+  (current image: `rawprogram0.xml`; older images also have
+  `rawprogram0.nouser.xml`) to `devcfg_SPI.mbn`. All other attributes,
+  partition offsets, other entries and `flash/devcfg.mbn` are untouched.
+- `40-repack` copies `flash/` into the artifact, so a full-image flash with
+  `arduino-flasher-cli`/QDL programs `devcfg_a` and `devcfg_b` from the SPI
+  payload. A partial flash that skips those partitions, or an image built
+  before stage 28, leaves the stock I2C devcfg and the same failure remains.
+
+`tests/devcfg-fixtures.sh` covers apply/idempotency/negative XML cases;
+`tests/verify-devcfg.sh` verifies the extracted flash payload (SPI SHA256,
+both mappings, stock `devcfg.mbn` preserved and not overwritten);
+`size-report.sh` records the flash files and mappings; the full-build asserts
+stage 28 ran and the mappings in `size-report.txt`. The stage is host-side
+and root-free, so it is not recorded in `/etc/buildinfo`; `work/devcfg.env`
+carries its state. Provenance and on-device checks are in
+`stages/28-devcfg/README.md`.
+
 ## Launcher stage (27-launcher)
 
 Stage `27-launcher` installs the CardputerZero APPLaunch launcher and makes it
@@ -689,8 +773,11 @@ The launcher's hardware discovery uses the compiled `cpos` defaults: the SPI
 keyboard node, `/dev/fb_lcd` (the `99-cardputerq-lcd.rules` symlink for
 `msm_dpu` framebuffer, falling back to `/dev/fb0`), the
 `4a80000.spi:spidev@0:backlight` sysfs device and the `m5io-hub-gpio`
-expander. Those exist only under the merged DTB from stages 25/26; the stock
-boot entry does not provide CardputerQ display/input.
+expander. Those exist only when the merged DTB from stages 25/26 is booted
+**and** SE0 is programmed as SPI through the `devcfg_a`/`devcfg_b` payload
+from stage 28; with the stock I2C devcfg `geni_spi` fails with `Invalid
+proto 3` and neither the M5IO hub nor backlight/keyboard probe. The stock
+boot entry does not provide CardputerQ display/input either.
 
 **Provenance and reruns.** The host script and the chroot installer use
 `lib/buildinfo.sh` (`buildinfo_compose`) to replace only the keys they own:
@@ -753,6 +840,12 @@ virt-customize -a work/upstream/*/disk-sdcard.img2 --copy-in ./file:/opt/
   lives in `work/launcher-src`, and its SDK/third-party download cache lives in
   `cache/launcher-github-source` (both ignored by git; `--clean` keeps
   `cache/`).
+- `28-devcfg` runs after `27-launcher` and before `30-clean`; it changes only
+  the extracted upstream `flash/` directory (adds `devcfg_SPI.mbn` and
+  rewrites the two devcfg `filename` attributes in `rawprogram*.xml`) plus
+  `work/devcfg.env`. It does not touch the rootfs, ESP, home partition,
+  `flash/devcfg.mbn`, `boot.img`, `qupfw` or the QDL XML beyond those two
+  attributes. `40-repack` includes `flash/` unchanged from `EXTRACT_DIR`.
 - `e2fsck -f -y` runs before repacking; `zerofree` is optional.
 - The rootfs keeps at least 10% free space; otherwise the stage warns. Growing
   it requires matching changes to the QDL partition definitions.
@@ -764,6 +857,8 @@ virt-customize -a work/upstream/*/disk-sdcard.img2 --copy-in ./file:/opt/
 - artifact checksum against the sidecar,
 - `disk-sdcard.img1` (ESP), `disk-sdcard.img2` (rootfs) and
   `disk-sdcard.img3` (home) are still present in the tar,
+- when `CPQ_ENABLE=yes`, `flash/devcfg.mbn`, `flash/devcfg_SPI.mbn` and
+  `flash/rawprogram0.xml` are present in the archive,
 - `info.json` references the artifact and has a sha256,
 - `e2fsck -fn` on the extracted rootfs (when `work/upstream` exists).
 
@@ -793,7 +888,8 @@ and checks the CardputerZeroQ installation:
 - unless `CPQ_KEEP_BUILD_DEPS=yes`, that no `gcc`/`linux-headers-*` packages
   remain in dpkg status; leftover apt caches/lists are informational warnings.
 
-`verify-driver.sh`, `verify-launcher.sh` and `verify-efi.sh` fail by default
+`verify-driver.sh`, `verify-launcher.sh`, `verify-efi.sh` and
+`verify-devcfg.sh` fail by default
 when their stage is disabled (`CPQ_ENABLE`/`LAUNCHER_ENABLE` not `yes`), so a
 skipped product stage cannot look verified; `--allow-disabled` or
 `VERIFY_ALLOW_DISABLED=1` is required for an intentional skip.
@@ -805,7 +901,9 @@ marker, Q groups, update lock, LightDM/default-target links, LaunchWizard/Pi
 marker absence, `/tmp` mode and the home partition link), and an
 `## EFI boot` section with `loader.conf`, entries,
 `qrb2210-arduino-imola*` DTBs, merged-DTB `fdtget` properties, the boot-mode
-script and the `CPQ_EFI_*` buildinfo lines.
+script and the `CPQ_EFI_*` buildinfo lines. It also records the flash
+`devcfg.mbn`/`devcfg_SPI.mbn` SHA256 values and the `devcfg_a`/`devcfg_b`
+rawprogram mappings.
 
 `tests/verify-launcher.sh` mounts the rootfs and home images read-only (needs
 root) and checks:
@@ -891,10 +989,12 @@ traversal cleanup refusal), `/etc/buildinfo` replacement/deduplication,
 platform-marker valid/idempotent/no-newline/NUL/CRLF/symlink handling, and
 verifier `--allow-disabled`/`VERIFY_ALLOW_DISABLED` contracts.
 `.github/workflows/full-build.yml` runs a `LAUNCHER_MASK_LIGHTDM`
-`yes`/`no` matrix, asserts stages 25/26/27 actually executed (no SKIP or
-disabled stage) and that `LAUNCHER_LIGHTDM_STATE` is `masked`/`disabled` as
-requested, and uploads `unoq-image-mask-<yes|no>`,
-`size-report-mask-<yes|no>` and `build-log-mask-<yes|no>` artifacts.
+`yes`/`no` matrix, asserts stages 25/26/27/28 actually executed (no SKIP or
+disabled stage), that `LAUNCHER_LIGHTDM_STATE` is `masked`/`disabled` as
+requested, and that the flash mapping points `devcfg_a`/`devcfg_b` at the
+pinned SPI payload; it runs `tests/verify-devcfg.sh` and uploads
+`unoq-image-mask-<yes|no>`, `size-report-mask-<yes|no>` and
+`build-log-mask-<yes|no>` artifacts.
 
 `tests/verify-efi.sh` mounts the ESP read-only (needs root; accepts an
 optional image path, default `work/upstream/*/disk-sdcard.img1`) and checks:
@@ -914,8 +1014,12 @@ optional image path, default `work/upstream/*/disk-sdcard.img1`) and checks:
 
 Real acceptance still needs a board: flash with QDL or
 `arduino-flasher-cli`, then check serial console, network, App Lab and the
-`unoq-product-info` command. Default boot should load the merged DTB and
-probe the CardputerZeroQ hub, keyboard, panel, battery and audio; also verify
+`unoq-product-info` command. The flash must include `devcfg_a`/`devcfg_b`
+(the full image does); check that `dmesg` has no `geni_spi ... Invalid
+proto 3`, `m5io-hub-core`/`m5io-hub-backlight` are loaded,
+`/sys/class/backlight/4a80000.spi:spidev@0:backlight` exists and the panel
+lights. Default boot should load the merged DTB and probe the
+CardputerZeroQ hub, keyboard, panel, battery and audio; also verify
 that the stock scheme is selectable (hold a key at boot or
 `cardputerzeroq-boot-mode stock`) and that
 `cardputerzeroq-boot-mode driver` restores the default. With the launcher

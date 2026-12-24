@@ -12,7 +12,9 @@ arm64 chroot, builds and installs the CardputerZeroQ drivers in a second
 chroot pass, adds a merged DTB and a second systemd-boot entry on the FAT32
 ESP (`disk-sdcard.img1`), builds and installs the CardputerZero APPLaunch
 launcher (updating the home partition `disk-sdcard.img3` for its per-user
-service link), cleans the rootfs, and repacks it in the upstream tar layout.
+service link), updates the flash devcfg programming payload so SE0 boots in
+SPI mode for the M5IO-HUB, cleans the rootfs, and repacks it in the upstream
+tar layout.
 Stage 27 applies the UNO Q no-desktop policy: it writes
 `/etc/applaunch/platform=cardputerq`, disables (and by default persistently
 masks) LightDM, sets `default.target=multi-user.target`, adds the Q
@@ -22,7 +24,12 @@ while keeping Arduino's ADB path and leaving partitions unchanged.
 The vendor bootloader (systemd-boot/ABL/U-Boot/firehose/QDL XML), partition
 layout, kernel, stock DTB and stock boot entries are vendor-owned and must
 stay intact. Stage 26 only adds a new DTB and entry and switches
-`loader.conf` default/timeout; the stock entry remains the fallback.
+`loader.conf` default/timeout; the stock entry remains the fallback. The one
+deliberate vendor-firmware change is the `devcfg_a`/`devcfg_b` programming
+mapping in `flash/rawprogram*.xml` (stage 28), which points at Arduino's
+`devcfg_SPI.mbn` because CardputerQ needs SE0 as SPI; stock
+`flash/devcfg.mbn` is kept and no `boot.img`/`qupfw`/U-Boot binary is
+modified.
 
 ## Layout
 
@@ -73,6 +80,14 @@ stay intact. Stage 26 only adds a new DTB and entry and switches
   `files/usr/local/bin/`. It validates the entry name/timeout, refuses to
   overwrite the stock entry, and requires the ESP stock DTB and video/sound
   overlay to be byte-identical to the rootfs copies stage 25 merged.
+- `stages/28-devcfg/`: host-side, root-free stage that installs the pinned
+  Arduino `devcfg_SPI.mbn` as `EXTRACT_DIR/<top>/flash/devcfg_SPI.mbn` and
+  maps the `devcfg_a`/`devcfg_b` entries in `flash/rawprogram*.xml` to it
+  (`apply-devcfg.py` apply/verify). Stock `flash/devcfg.mbn`, other flash
+  files, partition offsets and `boot.img`/`qupfw`/U-Boot stay untouched.
+  `work/devcfg.env` records the pinned SHA256 and flash path;
+  `tests/devcfg-fixtures.sh` and `tests/verify-devcfg.sh` cover the XML edit
+  and the extracted payload. Provenance is in `stages/28-devcfg/README.md`.
 - `stages/27-launcher/`: obtains the launcher `.deb` on the build host
   (`build-launcher.sh` cross-compiles the pinned `LAUNCHER_REF` at
   `LAUNCHER_VERSION`; `LAUNCHER_DEB_FILE`/`LAUNCHER_DEB_URL` override), mounts
@@ -97,14 +112,16 @@ stay intact. Stage 26 only adds a new DTB and entry and switches
   `user-service-link.sh`, `platform-marker.sh` and `staging.sh` are injectable
   `--root` helpers exercised by `tests/fixtures.sh`.
 - `tests/`: `lint.sh` (static + fixture tests), `fixtures.sh` (root-free
-  stage 27 fixture tests), `verify-image.sh` (artifact checks),
+  stage 27 fixture tests), `devcfg-fixtures.sh` (root-free stage 28
+  apply/verify fixtures), `verify-image.sh` (artifact checks),
   `verify-driver.sh` (rootfs driver/EFI-bootinfo checks, needs root),
   `verify-launcher.sh` (applaunch package/update lock, platform marker,
   groups/rules, LightDM state, kiosk startup, home-partition user link, ADB
   preservation, LAUNCHER_* buildinfo, `/tmp`; needs root),
   `verify-efi.sh` (ESP entries, loader.conf, merged DTB; needs root),
-  `size-report.sh` (rootfs/ESP/home size + launcher/driver/EFI inventory,
-  needs root).
+  `verify-devcfg.sh` (flash/devcfg_SPI.mbn SHA256, devcfg_a/b mapping, stock
+  devcfg preservation; root-free), `size-report.sh` (rootfs/ESP/home size +
+  launcher/driver/EFI/devcfg inventory, needs root).
 - `work/`, `cache/`, `dist/`: git-ignored build state, upstream cache and
   output. The driver source is fetched into `work/cardputerzeroq-src`, the
   launcher source into `work/launcher-src`, the launcher SDK/third-party
@@ -116,6 +133,7 @@ stay intact. Stage 26 only adds a new DTB and entry and switches
 ```bash
 ./tests/lint.sh          # bash -n, py_compile, shellcheck -S error, exec bits, fixtures
 ./tests/fixtures.sh      # root-free stage 27 LightDM/link/tmp/buildinfo fixtures
+./tests/devcfg-fixtures.sh # root-free stage 28 devcfg XML patch/verify fixtures
 ./build.sh --list        # list stages
 ./build.sh --plan        # resolve the pinned release over the network, no download
 git ls-remote https://github.com/m5stack/m5stack-linux-dtoverlays.git main  # check CPQ_REF
@@ -127,23 +145,26 @@ git ls-remote https://github.com/CardputerZero/launcher.git refs/heads/master  #
 ./tests/verify-driver.sh # driver checks on the built rootfs (root; runs in CI)
 ./tests/verify-launcher.sh # APPLaunch package/link/kiosk checks (root; runs in CI)
 ./tests/verify-efi.sh    # ESP boot layout checks (root; runs in CI)
+./tests/verify-devcfg.sh # flash/devcfg_SPI.mbn + rawprogram mapping (root-free; runs in CI)
 ./tests/size-report.sh   # rootfs/ESP/home + launcher/driver/EFI inventory (root; runs in CI)
 ```
 
 `make lint|plan|build|verify|clean|clean-all` wraps the same commands.
 
-When `LAUNCHER_ENABLE` / `CPQ_ENABLE` is not `yes`, the three verifiers
-(`verify-driver.sh`, `verify-launcher.sh`, `verify-efi.sh`) **fail by default**
+When `LAUNCHER_ENABLE` / `CPQ_ENABLE` is not `yes`, the four verifiers
+(`verify-driver.sh`, `verify-launcher.sh`, `verify-efi.sh`,
+`verify-devcfg.sh`) **fail by default**
 so a skipped product stage cannot look verified. For an intentional skip pass
 `--allow-disabled` or `VERIFY_ALLOW_DISABLED=1`; the full-build workflow asserts
-that stages 25/26/27 ran, so it never needs the opt-in.
+that stages 25/26/27/28 ran, so it never needs the opt-in.
 
 `verify-launcher.sh --require-q-capabilities` (or
 `VERIFY_REQUIRE_Q_CAPABILITIES=1`) is an optional check for the post-pin Q
 launcher package: it requires the concrete updater guards
 (`ConditionPathExists=!/etc/applaunch/platform` and the updater script's
-platform-marker fail-closed branch). It is off by default because the current
-`LAUNCHER_REF` is still the pre-Q-capability pin.
+platform-marker fail-closed branch). It is off by default for standalone
+runs; the full-build workflow passes it, and the pinned `LAUNCHER_REF`
+contains the Q-capable package payload.
 
 Run `./tests/lint.sh` after every change. Install `shellcheck` if it is
 missing; CI runs it. `--plan` needs network access only.
@@ -156,7 +177,10 @@ builds, launcher builds or `sudo` mounts locally. To test a pipeline change, pus
 `unoq-image-mask-<yes|no>` / `size-report-mask-<yes|no>` artifacts (the
 matrix runs both LightDM modes). Local work is limited to editing,
 `tests/lint.sh`, `tests/fixtures.sh`, `./build.sh --list` and
-`./build.sh --plan`.
+`./build.sh --plan`. A one-off devcfg correction on an already-built image
+may be applied locally with `stages/28-devcfg/apply-devcfg.py apply` followed
+by a plain tar/zstd repack (see `tests/verify-devcfg.sh`); that does not run
+the pipeline and is not a substitute for a successful CI full build.
 
 `verify-launcher.sh` reads `LAUNCHER_MASK_LIGHTDM` from the environment to
 match the image request; run it as
@@ -208,7 +232,10 @@ launcher fetch/SDK download unless a prebuilt package is configured.
    adds `/dtb/qcom/qrb2210-arduino-imola-cardputerzeroq.dtb` and
    `/loader/entries/<CPQ_EFI_ENTRY>`, switches `loader.conf` default/timeout,
    and installs `cardputerzeroq-boot-mode`; the stock entry stays as the
-   fallback. Never regenerate U-Boot `boot.img`.
+   fallback. Never regenerate U-Boot `boot.img`. The only allowed vendor
+   firmware change is stage 28's `devcfg_a`/`devcfg_b` programming mapping in
+   `flash/rawprogram*.xml` pointing at Arduino's `devcfg_SPI.mbn`; keep stock
+   `flash/devcfg.mbn` and never alter `boot.img`, `qupfw` or other flash files.
 10. Build the merged DTB only from the image's own boot-kernel DTB and
     overlays (`qrb2210-arduino-imola.dtb` + `qrb2210-arduino-imola-video_sound-usbc.dtbo`
     + `cardputerq-overlay.dtbo` + `jd9852a.dtbo`), and keep the validation
@@ -283,6 +310,15 @@ launcher fetch/SDK download unless a prebuilt package is configured.
     normal system security updates unmasked. Do not add
     `X-APPLaunch-CardputerQ`/OTA logic or change partition sizes on UNO Q;
     the image stays an integral-flash deliverable for this first release.
+16. SE0 SPI devcfg pinning: stage 28 must keep `CPQ_DEVCFG_SPI_SHA256` equal
+    to `stages/28-devcfg/files/devcfg_SPI.mbn` and the installed
+    `flash/devcfg_SPI.mbn`. `apply-devcfg.py` may only rewrite the `filename`
+    attribute on `devcfg_a`/`devcfg_b` entries; every other rawprogram
+    attribute/entry, the stock `devcfg.mbn`, partition offsets and other flash
+    files must remain byte-identical. `tests/verify-devcfg.sh` and
+    `tests/devcfg-fixtures.sh` must stay green; the full-build asserts stage
+    28 ran and that `size-report.txt` maps both devcfg partitions to the SPI
+    payload.
 
 ## Stage contract
 
@@ -360,7 +396,8 @@ launcher fetch/SDK download unless a prebuilt package is configured.
   Ubuntu 26.04 runner (manual dispatch or push to `test/full-build`) with a
   matrix over `LAUNCHER_MASK_LIGHTDM=yes`/`no`,
   including the CardputerZeroQ driver build (stage 25), EFI boot setup
-  (stage 26) and the launcher build/install (stage 27). It uses
+  (stage 26), the launcher build/install (stage 27) and the SE0 SPI devcfg
+  update (stage 28). It uses
   `ZSTD_LEVEL=12`, caches `cache/` keyed by
   `hashFiles('config/build.conf')` (the cache also holds
   `cache/launcher-github-source`), installs `device-tree-compiler`,
@@ -368,12 +405,15 @@ launcher fetch/SDK download unless a prebuilt package is configured.
   `libpng-dev`, `unzip`, `pkg-config`, `curl` and `python3-venv` plus a `scons` venv
   (`LAUNCHER_SCONS`), runs `tests/verify-image.sh`,
   `tests/verify-driver.sh`, `tests/verify-launcher.sh`,
-  `tests/verify-efi.sh` and `tests/size-report.sh`, asserts stages 25/26/27
-  actually ran (no SKIP/disabled stage) and that `LAUNCHER_LIGHTDM_STATE` is
-  `masked` for `yes` and `disabled` for `no`, and uploads `dist/` as
+  `tests/verify-efi.sh`, `tests/verify-devcfg.sh` and `tests/size-report.sh`,
+  asserts stages 25/26/27/28 actually ran (no SKIP/disabled stage), that
+  `LAUNCHER_LIGHTDM_STATE` is `masked` for `yes` and `disabled` for `no`,
+  and that `devcfg_a`/`devcfg_b` map to the pinned SPI payload in
+  `size-report.txt`, and uploads `dist/` as
   `unoq-image-mask-<yes|no>` (`compression-level: 0`), plus
-  `size-report-mask-<yes|no>` (including launcher, driver, EFI, LightDM,
-  group/update-lock and `/tmp` inventory) and `build-log-mask-<yes|no>`.
+  `size-report-mask-<yes|no>` (including launcher, driver, EFI, devcfg,
+  LightDM, group/update-lock and `/tmp` inventory) and
+  `build-log-mask-<yes|no>`.
 - On Ubuntu 26.04 install `qemu-user-binfmt`; `qemu-user-static` is only a
   virtual package there. The runner's Microsoft apt source is removed because
   it intermittently returns 403.
@@ -421,7 +461,18 @@ launcher fetch/SDK download unless a prebuilt package is configured.
 - MCU firmware (App/IAP/OTA) flashing and the spidev boot mode are not handled
   by this image; upstream's raw-spidev IAP helper
   (`scripts/cardputerq/device/spidev_iap_flash.py`) is not installed, so they
-  remain separate upstream/manual steps.
+  remain separate upstream/manual steps. SE0 SPI **is** handled by stage 28
+  (devcfg only); it does not flash the M5IO-HUB MCU firmware.
+- The stock UNO Q `devcfg` programs SE0 as I2C, which makes `geni_spi` fail
+  with `Invalid proto 3` and prevents `m5io-hub-*`/backlight/keyboard/audio
+  GPIO from probing (symptoms: black panel, `cpq-audio-gpio.service`
+  "MIC_EN line not found", APPLaunch "No keyboard device found"). Stage 28
+  maps `devcfg_a`/`devcfg_b` to Arduino's `devcfg_SPI.mbn` in
+  `flash/rawprogram*.xml`; a full-image flash writes the SPI payload. A
+  partial flash that skips `devcfg_a`/`devcfg_b`, or an image built before
+  stage 28, leaves the stock devcfg in place and the failure persists. The
+  stock `flash/devcfg.mbn` remains in the archive for reference/stock boot;
+  never overwrite it with the SPI payload.
 - Stage 25 only builds for kernels installed in the image. `CPQ_KVERS` must
   include the boot kernel from `info.json`; a missing kernel fails quickly.
   Re-check driver source compatibility with the image kernel when bumping
@@ -601,6 +652,13 @@ launcher fetch/SDK download unless a prebuilt package is configured.
   `adbd.service` enablement or `/adb_keys` content/permissions (preserve them
   across `dpkg -i`); do not enable `LaunchWizard.service` or write Raspberry
   Pi OOBE markers on UNO Q.
+- Stage 28 edits only `EXTRACT_DIR/<top>/flash/`: it installs
+  `devcfg_SPI.mbn` and changes the `filename` attribute of the
+  `devcfg_a`/`devcfg_b` lines in `rawprogram*.xml`. Do not edit other flash
+  XML attributes, `devcfg.mbn`, `boot.img`, `qupfw`, rawprogram offsets or
+  any partition/disk image from this stage. Keep `CPQ_DEVCFG_SPI_SHA256`
+  equal to the asset, and do not add public publishing of the Arduino devcfg
+  payload without the user's decision.
 - Redistributing Arduino firmware, kernel binaries or the Arduino name may be
   subject to licenses and trademarks. Do not add publishing to public
   releases without the user's decision.

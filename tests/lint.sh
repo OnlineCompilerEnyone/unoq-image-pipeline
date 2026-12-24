@@ -34,3 +34,6 @@ echo "exec bits: ok"
 
 echo "==> stage 27 fixture tests"
 ./tests/fixtures.sh
+
+echo "==> stage 28 devcfg fixture tests"
+./tests/devcfg-fixtures.sh
