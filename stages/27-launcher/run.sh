@@ -12,17 +12,28 @@
 # The package is installed inside the arm64 chroot while the separate
 # /home/arduino partition (HOME_PARTITION) is mounted at its real mountpoint,
 # so the per-user systemd enable link and the launcher settings live on the
-# home partition. In kiosk mode (default) the stage also:
-#   - enables linger for the launcher user (UID 1000) so APPLaunch.service
-#     starts from default.target without a desktop login,
-#   - disables LightDM and selects multi-user.target so X doesn't take DRM,
-#   - orders user@1000 after local-fs.target and cpq-audio-gpio.service,
-#   - grants the launcher user's group write access to the panel backlight,
-#   - writes an applaunch-power tmpfiles override for the UNO Q gpiod group,
-#   - leaves Arduino's adbd configuration untouched (only CardputerZero's own
-#     cardputer-adb-hotplug unit is removed).
+# home partition. Before dpkg the installer writes /etc/applaunch/platform
+# (cardputerq) so the shared package skips Raspberry Pi migration logic. The
+# Q image policy is:
+#   - ADB: preserve Arduino's adbd and /adb_keys byte/metadata-identically;
+#     remove only CardputerZero's cardputer-adb-hotplug unit and links,
+#   - first-release update lock: apt-mark hold applaunch and mask
+#     applaunch-updater.service (normal system security updates stay on),
+#   - dedicated cpq-network/cpq-rfkill groups and udev/polkit rules, plus the
+#     upstream audio/video/input/gpiod groups for the launcher user,
+#   - cpq-audio-gpio.service TimeoutStartSec=30s drop-in,
+#   - kiosk mode (LAUNCHER_KIOSK=yes): disable LightDM and optionally mask it
+#     persistently (LAUNCHER_MASK_LIGHTDM=yes, the default), set default.target
+#     to multi-user.target, enable linger and order user@1000 after local-fs
+#     and cpq-audio-gpio,
+#   - LAUNCHER_KIOSK=no leaves LightDM, default.target, linger and the desktop
+#     boot path untouched; the Q markers/groups/rules/update lock still apply.
 #
-# Provenance is appended to /etc/buildinfo as LAUNCHER_* keys.
+# The rootfs /tmp stays mode 1777; the package and helper scripts are staged
+# in a private 0700 directory under it and removed on success and failure.
+#
+# Provenance is rewritten in /etc/buildinfo as LAUNCHER_* keys (idempotent on
+# rerun; see lib/buildinfo.sh).
 #
 set -euo pipefail
 
@@ -30,6 +41,8 @@ set -euo pipefail
 source "$REPO_ROOT/lib/common.sh"
 # shellcheck source=../../lib/chroot.sh
 source "$REPO_ROOT/lib/chroot.sh"
+# shellcheck source=../../lib/buildinfo.sh
+source "$REPO_ROOT/lib/buildinfo.sh"
 source_state "$WORK_DIR/upstream.env"
 source_state "$WORK_DIR/image.env"
 
@@ -39,10 +52,11 @@ if [ "${LAUNCHER_ENABLE:-yes}" != "yes" ]; then
 fi
 
 require_cmd mount umount chroot mountpoint dpkg-deb sha256sum dumpe2fs awk sed find \
-    install mktemp readlink tr cat dirname rm mkdir
+    install mktemp readlink tr cat dirname basename rm mkdir stat
 
 LAUNCHER_USER="${LAUNCHER_USER:-arduino}"
 LAUNCHER_KIOSK="${LAUNCHER_KIOSK:-yes}"
+LAUNCHER_MASK_LIGHTDM="${LAUNCHER_MASK_LIGHTDM:-yes}"
 HOME_PARTITION="${HOME_PARTITION:-}"
 [ -n "$LAUNCHER_USER" ] || die "LAUNCHER_USER is not set"
 [ -n "${LAUNCHER_VERSION:-}" ] || die "LAUNCHER_VERSION is not set"
@@ -52,6 +66,26 @@ case "$LAUNCHER_KIOSK" in
     yes | no) ;;
     *) die "LAUNCHER_KIOSK must be yes or no, got: $LAUNCHER_KIOSK" ;;
 esac
+case "$LAUNCHER_MASK_LIGHTDM" in
+    yes | no) ;;
+    *) die "LAUNCHER_MASK_LIGHTDM must be yes or no, got: $LAUNCHER_MASK_LIGHTDM" ;;
+esac
+
+for helper in \
+    "$STAGE_DIR/install-in-chroot.sh" \
+    "$STAGE_DIR/lightdm-state.sh" \
+    "$STAGE_DIR/user-service-link.sh" \
+    "$STAGE_DIR/platform-marker.sh" \
+    "$STAGE_DIR/staging.sh" \
+    "$REPO_ROOT/lib/rootpath.sh" \
+    "$REPO_ROOT/lib/buildinfo.sh" \
+    "$STAGE_DIR/files/10-cardputerzeroq-backlight.rules" \
+    "$STAGE_DIR/files/49-cpq-network.rules" \
+    "$STAGE_DIR/files/70-cardputerq-rfkill.rules" \
+    "$STAGE_DIR/files/applaunch-power.conf" \
+    "$STAGE_DIR/files/40-cpq-timeout.conf"; do
+    [ -f "$helper" ] || die "missing stage 27 input: $helper"
+done
 
 SUDO=()
 if [ "$(id -u)" -ne 0 ]; then
@@ -179,6 +213,7 @@ MNT="$WORK_DIR/rootfs"
 HOME_MOUNTED=0
 HOME_MNT=""
 TMP_DIR="$(mktemp -d)"
+STAGE_TMP_HOST=""
 
 cleanup() {
     local rc="$1"
@@ -193,6 +228,14 @@ cleanup() {
             warn "home mount is still present: $HOME_MNT"
             rc=1
         fi
+    fi
+    if [ -n "$STAGE_TMP_HOST" ] && [ -e "$STAGE_TMP_HOST" ]; then
+        "${SUDO[@]}" bash "$STAGE_DIR/staging.sh" cleanup \
+            --root "$MNT" --dir "$STAGE_TMP_HOST" || {
+            warn "failed to remove staging directory: $STAGE_TMP_HOST"
+            rc=1
+        }
+        STAGE_TMP_HOST=""
     fi
     chroot_teardown "$MNT"
     set +e
@@ -259,54 +302,84 @@ log "Mounting home partition $HOME_IMG on $HOME_MNT"
 "${SUDO[@]}" mount -o loop "$HOME_IMG" "$HOME_MNT"
 HOME_MOUNTED=1
 
-# --- Install in the chroot --------------------------------------------------
+# --- Stage and install in the chroot ---------------------------------------
+
+# Prepare a private 0700 staging directory under the image's /tmp. staging.sh
+# validates (never modifies) an existing 1777 /tmp and creates it only when
+# missing, avoiding the old `install -d -m 0755 "$MNT/tmp"` bug.
+STAGE_TMP_HOST="$("${SUDO[@]}" bash "$STAGE_DIR/staging.sh" prepare --root "$MNT")"
+[ -n "$STAGE_TMP_HOST" ] && [ -d "$STAGE_TMP_HOST" ] ||
+    die "failed to prepare private staging directory"
+STAGE_TMP_GUEST="/tmp/$(basename "$STAGE_TMP_HOST")"
+log "Private staging directory: $STAGE_TMP_GUEST (root-only, removed after install)"
+
+"${SUDO[@]}" install -d -m 0700 "$STAGE_TMP_HOST/files"
+"${SUDO[@]}" install -m 0600 "$DEB" "$STAGE_TMP_HOST/unoq-applaunch.deb"
+for script in \
+    install-in-chroot.sh \
+    lightdm-state.sh \
+    user-service-link.sh \
+    platform-marker.sh; do
+    "${SUDO[@]}" install -m 0755 "$STAGE_DIR/$script" "$STAGE_TMP_HOST/$script"
+done
+for lib in rootpath.sh buildinfo.sh; do
+    "${SUDO[@]}" install -m 0644 "$REPO_ROOT/lib/$lib" "$STAGE_TMP_HOST/$lib"
+done
+for f in \
+    10-cardputerzeroq-backlight.rules \
+    49-cpq-network.rules \
+    70-cardputerq-rfkill.rules \
+    applaunch-power.conf \
+    40-cpq-timeout.conf; do
+    "${SUDO[@]}" install -m 0644 "$STAGE_DIR/files/$f" "$STAGE_TMP_HOST/files/$f"
+done
 
 log "Installing APPLaunch in the arm64 chroot"
-"${SUDO[@]}" install -d -m 0755 "$MNT/tmp"
-"${SUDO[@]}" install -m 0644 "$DEB" "$MNT/tmp/unoq-applaunch.deb"
-"${SUDO[@]}" install -m 0755 "$STAGE_DIR/install-in-chroot.sh" \
-    "$MNT/tmp/unoq-launcher-install.sh"
-
-"${SUDO[@]}" install -d -m 0755 "$MNT/etc/udev/rules.d"
-"${SUDO[@]}" install -m 0644 "$STAGE_DIR/files/10-cardputerzeroq-backlight.rules" \
-    "$MNT/etc/udev/rules.d/10-cardputerzeroq-backlight.rules"
-"${SUDO[@]}" install -d -m 0755 "$MNT/etc/tmpfiles.d"
-"${SUDO[@]}" install -m 0644 "$STAGE_DIR/files/applaunch-power.conf" \
-    "$MNT/etc/tmpfiles.d/applaunch-power.conf"
-
 chroot_run "$MNT" \
-    LAUNCHER_PACKAGE=/tmp/unoq-applaunch.deb \
+    LAUNCHER_PACKAGE="$STAGE_TMP_GUEST/unoq-applaunch.deb" \
+    LAUNCHER_HELPERS_DIR="$STAGE_TMP_GUEST" \
     LAUNCHER_USER="$LAUNCHER_USER" \
     LAUNCHER_UID=1000 \
     LAUNCHER_KIOSK="$LAUNCHER_KIOSK" \
-    /bin/bash /tmp/unoq-launcher-install.sh
+    LAUNCHER_MASK_LIGHTDM="$LAUNCHER_MASK_LIGHTDM" \
+    /bin/bash "$STAGE_TMP_GUEST/install-in-chroot.sh"
 
-"${SUDO[@]}" rm -f "$MNT/tmp/unoq-launcher-install.sh" "$MNT/tmp/unoq-applaunch.deb"
+# The installer removes its own private work directory and ADB guard; the
+# staging directory is removed here before buildinfo is rewritten.
+"${SUDO[@]}" bash "$STAGE_DIR/staging.sh" cleanup --root "$MNT" --dir "$STAGE_TMP_HOST"
+STAGE_TMP_HOST=""
+
+# Fail fast if the installer left its recovery work behind or skipped the
+# platform marker; verify-launcher.sh checks the complete image later.
+[ ! -e "$MNT/tmp/unoq-adb-guard" ] && [ ! -L "$MNT/tmp/unoq-adb-guard" ] ||
+    die "ADB guard directory was left behind in the image /tmp"
+leftover_work="$(find "$MNT/tmp" -mindepth 1 -maxdepth 1 -name 'unoq-launcher-work.*' -print -quit 2>/dev/null || true)"
+[ -z "$leftover_work" ] ||
+    die "private installer work directory left behind: ${leftover_work#"$MNT"}"
+[ -f "$MNT/etc/applaunch/platform" ] && [ ! -L "$MNT/etc/applaunch/platform" ] ||
+    die "installer did not write a regular /etc/applaunch/platform marker"
+[ "$(cat "$MNT/etc/applaunch/platform" 2>/dev/null || true)" = "cardputerq" ] ||
+    die "unexpected /etc/applaunch/platform content"
 
 # --- Record provenance ------------------------------------------------------
 
 log "Recording launcher provenance in /etc/buildinfo"
-if [ -f "$MNT/etc/buildinfo" ]; then
-    # Keep the LAUNCHER_ADB_* lines written by install-in-chroot.sh; replace
-    # only the keys this stage owns so reruns stay idempotent.
-    awk '!/^LAUNCHER_(PACKAGE|VERSION|SHA256|SOURCE|REPO|COMMIT|USER|KIOSK)=/' \
-        "$MNT/etc/buildinfo" >"$TMP_DIR/buildinfo"
-else
-    : >"$TMP_DIR/buildinfo"
-fi
-{
-    printf 'LAUNCHER_PACKAGE=%s\n' "$PKG_NAME"
-    printf 'LAUNCHER_VERSION=%s\n' "$PKG_VERSION"
-    printf 'LAUNCHER_SHA256=%s\n' "$DEB_SHA256"
-    printf 'LAUNCHER_SOURCE=%s\n' "$LAUNCHER_SOURCE"
-    printf 'LAUNCHER_REPO=%s\n' "$LAUNCHER_REPO"
-    printf 'LAUNCHER_COMMIT=%s\n' "$LAUNCHER_COMMIT"
-    printf 'LAUNCHER_USER=%s\n' "$LAUNCHER_USER"
-    printf 'LAUNCHER_KIOSK=%s\n' "$LAUNCHER_KIOSK"
-} >>"$TMP_DIR/buildinfo"
+# Keep the runtime/result keys written inside the chroot (ADB states, LightDM
+# state, platform) and replace only the keys this host script owns.
+buildinfo_compose "$MNT/etc/buildinfo" \
+    "$BUILDINFO_LAUNCHER_HOST_DROP" \
+    "LAUNCHER_PACKAGE=$PKG_NAME" \
+    "LAUNCHER_VERSION=$PKG_VERSION" \
+    "LAUNCHER_SHA256=$DEB_SHA256" \
+    "LAUNCHER_SOURCE=$LAUNCHER_SOURCE" \
+    "LAUNCHER_REPO=$LAUNCHER_REPO" \
+    "LAUNCHER_COMMIT=$LAUNCHER_COMMIT" \
+    "LAUNCHER_USER=$LAUNCHER_USER" \
+    "LAUNCHER_KIOSK=$LAUNCHER_KIOSK" \
+    "LAUNCHER_MASK_LIGHTDM=$LAUNCHER_MASK_LIGHTDM" >"$TMP_DIR/buildinfo"
 "${SUDO[@]}" install -m 0644 "$TMP_DIR/buildinfo" "$MNT/etc/buildinfo"
 
 "${SUDO[@]}" sync
 cleanup 0 || die "failed to unmount home/rootfs after installing APPLaunch"
 trap - EXIT
-log "APPLaunch $PKG_VERSION installed ($LAUNCHER_SOURCE; kiosk=$LAUNCHER_KIOSK)"
+log "APPLaunch $PKG_VERSION installed ($LAUNCHER_SOURCE; kiosk=$LAUNCHER_KIOSK mask_lightdm=$LAUNCHER_MASK_LIGHTDM)"

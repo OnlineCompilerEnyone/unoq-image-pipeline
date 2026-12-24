@@ -16,6 +16,8 @@ set -euo pipefail
 
 # shellcheck source=../../lib/common.sh
 source "$REPO_ROOT/lib/common.sh"
+# shellcheck source=../../lib/buildinfo.sh
+source "$REPO_ROOT/lib/buildinfo.sh"
 source_state "$WORK_DIR/upstream.env"
 source_state "$WORK_DIR/image.env"
 
@@ -185,18 +187,11 @@ awk -v entry="$CPQ_EFI_ENTRY" -v timeout="$CPQ_EFI_TIMEOUT" '
     "$ROOTFS_MNT/usr/local/bin/cardputerzeroq-boot-mode"
 
 log "Recording EFI boot provenance in /etc/buildinfo"
-if [ -f "$ROOTFS_MNT/etc/buildinfo" ]; then
-    awk '!/^CPQ_EFI_DTB=/ && !/^CPQ_EFI_ENTRY=/ && !/^CPQ_BOOT_TIMEOUT=/ && !/^CPQ_STOCK_ENTRY=/' \
-        "$ROOTFS_MNT/etc/buildinfo" >"$TMP_DIR/buildinfo"
-else
-    : >"$TMP_DIR/buildinfo"
-fi
-{
-    printf 'CPQ_EFI_DTB=%s\n' "/dtb/qcom/qrb2210-arduino-imola-cardputerzeroq.dtb"
-    printf 'CPQ_EFI_ENTRY=%s\n' "$CPQ_EFI_ENTRY"
-    printf 'CPQ_BOOT_TIMEOUT=%s\n' "$CPQ_EFI_TIMEOUT"
-    printf 'CPQ_STOCK_ENTRY=%s\n' "$STOCK_ID"
-} >>"$TMP_DIR/buildinfo"
+buildinfo_compose "$ROOTFS_MNT/etc/buildinfo" "$BUILDINFO_CPQ_EFI_DROP" \
+    "CPQ_EFI_DTB=/dtb/qcom/qrb2210-arduino-imola-cardputerzeroq.dtb" \
+    "CPQ_EFI_ENTRY=$CPQ_EFI_ENTRY" \
+    "CPQ_BOOT_TIMEOUT=$CPQ_EFI_TIMEOUT" \
+    "CPQ_STOCK_ENTRY=$STOCK_ID" >"$TMP_DIR/buildinfo"
 "${SUDO[@]}" cp "$TMP_DIR/buildinfo" "$ROOTFS_MNT/etc/buildinfo"
 
 "${SUDO[@]}" sync

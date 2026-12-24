@@ -16,8 +16,10 @@ stack by installing a merged DTB and a second systemd-boot entry on the ESP
 and making it the default boot scheme while leaving the stock entry as the
 fallback. Stage `27-launcher` cross-builds the pinned CardputerZero APPLaunch
 launcher on the build host, installs its arm64 `.deb` in the rootfs and
-configures the kiosk startup path (user service on UID 1000, linger, no
-LightDM) while leaving Arduino's `adbd` configuration intact.
+configures the UNO Q no-desktop startup path (platform marker, user service on
+UID 1000, linger, LightDM disabled and by default persistently masked,
+`multi-user.target`), Q wireless/audio permissions and the first-release
+update lock while leaving Arduino's `adbd` configuration intact.
 
 ## Non-goals
 
@@ -45,7 +47,13 @@ LightDM) while leaving Arduino's `adbd` configuration intact.
   only CardputerZero's `cardputer-adb-hotplug` unit is removed.
 - Designing a new on-device update/OOBE policy. The launcher's own updater is
   installed by its package and runs against the `launcher-latest` release
-  channel; the image does not add an A/B or rollback scheme.
+  channel; the image does not add an A/B or rollback scheme. For the Q first
+  release the image instead holds `applaunch` and masks the
+  applaunch-touching `applaunch-updater.service`, and does not implement
+  `X-APPLaunch-CardputerQ`/OTA.
+- Resizing or growing partitions on UNO Q. The rootfs/ESP/home layout stays
+  vendor-owned; expansion for another device (CardputerZero/Zero with
+  LaunchWizard) is out of scope here.
 
 ## Invariants
 
@@ -60,13 +68,17 @@ LightDM) while leaving Arduino's `adbd` configuration intact.
    are removed and regenerated before `ssh.service`, logs and apt caches are
    removed.
 4. **Provenance is recorded.** `/etc/buildinfo` contains the product name,
-   upstream version, upstream sha256 and build timestamp; stage 25 appends
-   `CPQ_REPO`, `CPQ_COMMIT`, `CPQ_KVERS` and `CPQ_PATCHES`, and stage 26
+   upstream version, upstream sha256 and build timestamp; stage 25 writes
+   (replacing its own keys on rerun) `CPQ_REPO`, `CPQ_COMMIT`, `CPQ_KVERS` and
+   `CPQ_PATCHES`, and stage 26
    appends `CPQ_EFI_DTB`, `CPQ_EFI_ENTRY`, `CPQ_BOOT_TIMEOUT` and
    `CPQ_STOCK_ENTRY`. Stage 27 appends `LAUNCHER_PACKAGE`, `LAUNCHER_VERSION`,
    `LAUNCHER_SHA256`, `LAUNCHER_SOURCE`, `LAUNCHER_REPO`, `LAUNCHER_COMMIT`,
-   `LAUNCHER_USER`, `LAUNCHER_KIOSK` and the ADB preservation keys
-   (`LAUNCHER_ADBD_*`, `LAUNCHER_ADB_KEYS_*`).
+   `LAUNCHER_USER`, `LAUNCHER_KIOSK`, `LAUNCHER_MASK_LIGHTDM`,
+   `LAUNCHER_PLATFORM`, `LAUNCHER_LIGHTDM_STATE`,
+   `LAUNCHER_LIGHTDM_PREMASKED` and the ADB preservation keys
+   (`LAUNCHER_ADBD_*`, `LAUNCHER_ADB_KEYS_*`). Keys owned by a stage are
+   replaced, never duplicated; the verifiers reject duplicate keys.
 5. **Pinned inputs.** `UPSTREAM_VERSION` + `UPSTREAM_SHA256` are checked
    against `info.json`; a mismatch fails the build. `CPQ_REF` pins the
    CardputerZeroQ driver source on `m5stack-linux-dtoverlays` `main`; bump it
@@ -110,15 +122,62 @@ LightDM) while leaving Arduino's `adbd` configuration intact.
     package is validated (`applaunch`, arm64, expected version) before
     installation. Its user unit is enabled only for the launcher user on the
     persistent home partition; no global `/etc/systemd/user` enable link is
-    shipped. In kiosk mode LightDM is disabled and `default.target` is
-    `multi-user.target`; `adbd.service` and `/adb_keys` are left as the
-    upstream image provides them, and `cardputer-adb-hotplug.service` is not
-    shipped/enabled.
+    shipped; the managed link is repaired conservatively (home mount root and
+    existing parent directories owned by the launcher UID/GID and traversable,
+    existing `.config` permissions/content preserved, only missing directories
+    created, escaping parent links and unknown/foreign entries fail). Before
+    `dpkg -i` the image-owned `/etc/applaunch/platform` marker is written
+    (`cardputerq` or `cardputerq\n`, root:root 0644 in a root:root 0755
+    directory; NUL padding, CRLF and extra lines rejected like the launcher
+    validators). In kiosk mode LightDM is
+    disabled and (unless `LAUNCHER_MASK_LIGHTDM=no`) persistently masked at
+    the exact top-level `/etc/systemd/system/lightdm.service -> /dev/null`,
+    managed enable links are explicitly removed, and `default.target` is
+    `multi-user.target`; a valid pre-existing mask is preserved, `mask=no`
+    never creates/unmasks one, absent LightDM is `absent`, `kiosk=no` is
+    `unchanged` (verification fails nonzero on mismatch). Debian trixie's
+    package-managed `/etc/init.d/lightdm` and
+    `/etc/rc0..6.d/[SK]##lightdm` links (Debian defaults: K01 in rc0/1/6,
+    S30 in rc2-5) are recognised/verified as managed: the installed native
+    unit makes
+    `systemd-sysv-generator` skip generation, so disable/mask stays effective
+    and the package-owned SysV files remain; unknown/custom SysV paths,
+    orphan SysV files, corrupt top-level units, runtime masks,
+    unrecognized aliases and other display managers fail. LightDM autologin
+    configs (`lightdm.conf`, `/etc/lightdm/lightdm.conf.d`, vendor
+    `/usr/share/lightdm/lightdm.conf.d`) are recorded/reported as neutralized
+    while LightDM is disabled/masked/absent; TTY/serial autologin remains a
+    hard conflict. The cached
+    `/var/cache/APPLaunch/updates/installed.deb` is root:root 0600 inside a
+    root:root 0700 directory. `adbd.service` and `/adb_keys`
+    type/owner/mode/target/content are
+    preserved (backup restored via an EXIT trap), and
+    `cardputer-adb-hotplug.service` is not shipped/enabled. No
+    `LaunchWizard.service`, `run-oobe`/`run-keyboard-guide` markers, `piwiz`
+    autostart, `99-cardputerzero-firstboot.conf` LightDM autologin or
+    Raspberry Pi `userconfig` is written.
 12. **Launcher hardware depends on the boot scheme.** The launcher's compiled
     `cpos` defaults expect the CardputerQ JD9852 panel (`/dev/fb_lcd` from
     `msm_dpu`), the M5IO-hub keyboard/backlight and `m5io-hub-gpio`. These
     exist only under the merged DTB installed by stage 26; the stock boot
     entry remains a fallback for stock hardware, not a launcher target.
+13. **Q permissions are narrow and explicit.** Stage 27 creates system groups
+    `cpq-network` and `cpq-rfkill` containing only the launcher user, ensures
+    the launcher user is in the upstream `audio`, `video`, `input` and
+    `gpiod` groups, and installs `/etc/polkit-1/rules.d/49-cpq-network.rules`
+    (four NetworkManager actions for `cpq-network`) and
+    `/etc/udev/rules.d/70-cardputerq-rfkill.rules` (`/dev/rfkill`, group
+    `cpq-rfkill`, mode 0660). Verification scans `/etc`, `/run` and vendor
+    udev rule directories and fails on a later rule that would override the
+    rfkill GROUP/MODE, while reporting earlier overridden rules. It adds the
+    `cpq-audio-gpio.service.d/40-cpq-timeout.conf` (`TimeoutStartSec=30s`)
+    drop-in and `user@1000` `After`/`Wants` ordering. No unrelated groups,
+    broad admin polkit rules or world-writable device nodes are added.
+14. **Q first-release update lock.** Stage 27 runs `apt-mark hold applaunch`
+    (recorded as `Status: hold ok installed`) and masks only
+    `applaunch-updater.service` when shipped; the apps updater and normal
+    system security updates remain available. No `X-APPLaunch-CardputerQ`
+    field or OTA path is added, and no partition resizing/expansion is done.
 
 ## Stage contract
 
@@ -143,7 +202,7 @@ trap calls `chroot_teardown`, which restores the replaced files and unmounts
 in reverse order. The stage needs network on the host (sparse git fetch of
 the pinned driver source into `work/cardputerzeroq-src`) and inside the
 chroot (`apt-get`). It writes no new state file; its output is the modified
-rootfs, the appended `/etc/buildinfo` lines and the merged boot-kernel DTB
+rootfs, the replaced `/etc/buildinfo` `CPQ_*` driver lines and the merged boot-kernel DTB
 handed to stage 26 in `work/cardputerzeroq-efi/`. `CPQ_ENABLE=no` makes it
 exit 0 without touching the image.
 
@@ -162,12 +221,21 @@ stock entries untouched, appends the `CPQ_EFI_*`/`CPQ_BOOT_TIMEOUT`/
 (reusing `cache/launcher-github-source` for the launcher SDK/third-party
 downloads), or uses `LAUNCHER_DEB_FILE` / `LAUNCHER_DEB_URL`+`SHA256`. It then
 mounts the rootfs with `lib/chroot.sh`, mounts `HOME_PARTITION` at the
-launcher user's `/home/arduino` mountpoint, copies the package and
-`install-in-chroot.sh`, installs the backlight rule and tmpfiles override,
-and runs `dpkg -i` plus the user/kiosk setup inside the chroot. The
+launcher user's `/home/arduino` mountpoint, validates the image `/tmp`
+(1777, never chmod'ed) and creates a private root-only staging directory
+under it, copies the package, installer, injectable helpers (`lightdm-state.sh`,
+`user-service-link.sh`, `platform-marker.sh`, `staging.sh`), `lib/rootpath.sh`,
+`lib/buildinfo.sh` and the managed rule/drop-in files, and runs
+`install-in-chroot.sh` inside the chroot. The installer writes
+`/etc/applaunch/platform` and the `gpiod` tmpfiles override before `dpkg -i`,
+guards `/adb_keys`/`adbd` and removes `cardputer-adb-hotplug` residues,
+applies the update lock, groups/rules/audio timeout, per-user link repair and
+kiosk/LightDM state, and writes its `/etc/buildinfo` keys. The host script
+then removes the staging directory, checks that no private work directory or
+ADB guard leaked, rewrites only its own `LAUNCHER_*` keys, and records the
+launcher provenance. The
 EXIT trap unmounts the home image first and then calls `chroot_teardown`. It
-appends the `LAUNCHER_*` keys to `/etc/buildinfo` and leaves no new state
-file; `LAUNCHER_ENABLE=no` skips it. It is rerunnable with
+leaves no new state file; `LAUNCHER_ENABLE=no` skips it. It is rerunnable with
 `--only 27-launcher` once earlier state exists. The stage does not create new
 static state for later stages; its output is the modified rootfs, the home
 partition and the buildinfo lines.
@@ -451,7 +519,16 @@ is required for every acquisition path.
 
 **Installation.** The stage mounts the rootfs with `lib/chroot.sh` and also
 mounts the home image (`HOME_PARTITION`, `disk-sdcard.img3`) at the launcher
-user's real home (`/home/arduino`). The package postinst enables
+user's real home (`/home/arduino`). The rootfs `/tmp` must already be a real
+root:root 1777 directory; `staging.sh prepare` validates it without changing
+its mode (creating it as 1777 only when missing) and creates a private
+root-only `/tmp/unoq-launcher.XXXXXXXX` directory. `staging.sh cleanup` only
+removes a direct child of `ROOT/tmp` with the `unoq-launcher.*` name and
+rejects `/`, `.` or `..` components so a crafted `--dir` cannot traverse
+outside `/tmp`. The package, installer,
+injectable helpers, `lib/rootpath.sh`/`lib/buildinfo.sh` and managed
+rule/drop-in templates are copied there, so no helper files remain in the
+image. The package postinst enables
 `APPLaunch.service` for UID 1000 offline through
 `/home/arduino/.config/systemd/user/default.target.wants`; mounting the home
 partition there makes that link write to `disk-sdcard.img3` instead of the
@@ -460,45 +537,153 @@ maps UID 1000 to `LAUNCHER_USER`, that the rootfs `/etc/fstab` entry for the
 home mountpoint names the same UUID as the home image, and that the home image
 is not the rootfs image; it installs `xdg-user-dirs` if missing (the package
 also lists it in `20-customize/packages.list`), keeps
-`/var/cache/APPLaunch/updates/installed.deb` for the updater's rollback path,
-and repairs the per-user link if the chroot lacked `runuser`.
+`/var/cache/APPLaunch/updates/installed.deb` (root:root 0600 in a root:root
+0700 `updates/` directory) for the updater's rollback path,
+and repairs the per-user link through `user-service-link.sh` if the chroot
+lacked `runuser` or the link is wrong. That helper only touches the managed
+link: the home mount root and existing parent directories must be owned by
+the launcher UID/GID and traversable, existing `.config` mode (for example
+0700) and user files are preserved, only missing directories are created
+(`install -d -o 1000 -g 1000`), existing directories are never chmod/chown'ed,
+parent symlinks that escape the user's home are refused, and a regular file,
+unknown symlink target or foreign link fails without being overwritten; the
+link itself is repaired with `chown -h`.
+
+Before `dpkg -i`, `platform-marker.sh` writes `/etc/applaunch/platform`
+(exactly `cardputerq` or `cardputerq\n`, root:root 0644; `/etc/applaunch`
+root:root 0755, no symlink or unprivileged-writable parent; NUL padding,
+CRLF and extra lines are rejected like the launcher validators) and the
+installer places
+`/etc/tmpfiles.d/applaunch-power.conf` so the postinst's immediate tmpfiles
+application uses UNO Q's `gpiod` rule rather than falling back to the
+`gpio`-group `/usr/lib` copy. The marker is image-owned and never overwritten
+by package upgrades.
 
 The package postinst runs CardputerZero's `cardputer-adb migrate`, which can
 touch `/adb_keys` and enable `cardputer-adb-hotplug.service` when `adbd` is
 enabled. UNO Q uses Arduino's ADB stack, so `install-in-chroot.sh` installs an
-EXIT trap that restores `/adb_keys` and removes only the
+EXIT trap that restores `/adb_keys` from a `cp -a` backup and removes only the
 `cardputer-adb-hotplug` unit/links (including on a failed `dpkg -i`), and
-leaves `adbd.service` untouched. It records `adbd.service`'s enabled state and
-`/adb_keys` presence before and after, fails if either changed, and appends
-the four `LAUNCHER_ADBD_*`/`LAUNCHER_ADB_KEYS_*` keys to `/etc/buildinfo`.
-A leftover guard directory from an interrupted run is recovered before a new
-backup is made, so a retry never backs up already-mutated state. (The
-launcher's own Settings → ADB toggle still calls the CardputerZero helper;
-that is documented as a hardware caveat, not changed by the image build.)
+leaves `adbd.service` untouched. The before/after state strings record
+`absent`, `present:file:uid:gid:mode:sha256`, `present:symlink:uid:gid:target`
+or `present:other:...` (public-key content is represented only by a hash);
+the stage fails if `adbd.service` or any `/adb_keys` field changed and writes
+`LAUNCHER_ADBD_*`/`LAUNCHER_ADB_KEYS_*` to `/etc/buildinfo`. A leftover guard
+directory from an interrupted run is validated and recovered before a new
+backup is made, so a retry never backs up already-mutated state; an incomplete
+unused guard is discarded. (The launcher's own Settings → ADB toggle still
+calls the CardputerZero helper; that is documented as a hardware caveat, not
+changed by the image build.)
 
-**Startup and kiosk mode.** `APPLaunch.service` is the package's systemd
-**user** unit (`After/Wants=pipewire-pulse.service`, UID 1000). In kiosk mode
-(`LAUNCHER_KIOSK=yes`, default) the stage:
+**Q permissions and update lock.** After package installation the stage:
 
-- creates `/var/lib/systemd/linger/arduino` so the UID 1000 user manager
-  starts at boot without a login;
-- removes any global `/etc/systemd/user` APPLaunch enable link (only UID 1000
-  should run the launcher);
-- disables LightDM, removes the `display-manager.service` link and sets
-  `default.target` to `multi-user.target` so X does not take the DRM device;
-- adds `user@1000.service.d/10-cardputerzeroq.conf` ordering the user manager
-  after `local-fs.target` (home mount) and `cpq-audio-gpio.service` when stage
-  25 installed it;
+- holds `applaunch` for the first release with `apt-mark hold applaunch`
+  (`Status: hold ok installed`) and masks only
+  `/etc/systemd/system/applaunch-updater.service -> /dev/null` when the
+  package ships that unit (the first-release updater that can replace
+  `applaunch`); the AppStore/apps updater, `apt update` and normal system
+  security updates are not masked;
+- creates system groups `cpq-network` and `cpq-rfkill` (refusing unexpected
+  members) and adds only `arduino` to them; ensures `arduino` is in the
+  upstream `audio`, `video`, `input` and `gpiod` groups without adding
+  unrelated groups;
+- installs `/etc/polkit-1/rules.d/49-cpq-network.rules` (four NetworkManager
+  actions for `cpq-network`) and
+  `/etc/udev/rules.d/70-cardputerq-rfkill.rules` (`/dev/rfkill` group
+  `cpq-rfkill`, mode 0660), plus the existing backlight rule and
+  `applaunch-power.conf` tmpfiles override (root:root 0644);
+- installs `/etc/systemd/system/cpq-audio-gpio.service.d/40-cpq-timeout.conf`
+  with `TimeoutStartSec=30s` and requires the stage 25 unit, executable
+  `cpq-audio-gpio.sh` and `multi-user.target.wants` link (a missing GPIO unit
+  fails a kiosk build instead of silently degrading).
+
+**Startup and LightDM state machine.** `APPLaunch.service` is the package's
+systemd **user** unit (`After/Wants=pipewire-pulse.service`, UID 1000). In
+kiosk mode (`LAUNCHER_KIOSK=yes`, default) the stage:
+
+- creates `/var/lib/systemd/linger/arduino` (root:root 0644) so the UID 1000
+  user manager starts at boot without a login;
+- removes any global `/etc/systemd/user` or stale system-level
+  `/etc/systemd/system` APPLaunch enable link (only UID 1000 should run it),
+  then repairs the managed home-partition link;
+- runs `lightdm-state.sh apply` (see below) to disable/mask LightDM and
+  explicitly remove its enable links, sets `default.target` to
+  `multi-user.target` (replacing a `graphical.target` link, resolving valid
+  relative/bare targets such as `../../../usr/lib/systemd/system/multi-user.target`
+  or `multi-user.target`, and refusing to overwrite an unknown
+  `default.target` file/symlink);
+- adds `user@1000.service.d/10-cardputerzeroq.conf` with `After=local-fs.target`,
+  `After=cpq-audio-gpio.service` and `Wants=cpq-audio-gpio.service`;
 - installs `/etc/udev/rules.d/10-cardputerzeroq-backlight.rules` (grant the
   `video` group write access to the M5IO backlight brightness) and
-  `/etc/tmpfiles.d/applaunch-power.conf` (override the package's `gpio` group
-  lines with UNO Q's `gpiod` group for the status LED and cpufreq paths).
+  `/etc/tmpfiles.d/applaunch-power.conf` (override the package's `gpio`
+  group lines with UNO Q's `gpiod` group for the status LED and cpufreq
+  paths; also applied before `dpkg -i`).
 
-With `LAUNCHER_KIOSK=no` the package and per-user link are installed but
-LightDM/default.target/linger are left alone, so APPLaunch starts only after
-the launcher user logs in. `LaunchWizard` is installed by the package but its
-service is not enabled: it is the Raspberry Pi OOBE (`raspi-config`, `piwiz`,
-`rpi-first-boot-wizard`), and UNO Q keeps Arduino's user/first-boot setup.
+The LightDM state machine (`lightdm-state.sh`, injectable `--root` and
+`--systemctl`) runs for both kiosk modes and records `LIGHTDM_STATE` and
+`LIGHTDM_PREMASKED`:
+
+- `kiosk=yes`, LightDM package + vendor unit present, no mask: run
+  `systemctl --root=ROOT disable lightdm.service` (nonzero exit fails), then
+  explicitly remove managed enable links — the declared
+  `display-manager.service` alias and `*.wants/` / `*.requires/` links for
+  `lightdm.service`/`display-manager.service` — because systemd 255 returns 0
+  for `disable` on a masked unit while leaving them in place. With
+  `LAUNCHER_MASK_LIGHTDM=yes` (default) create the top-level
+  `/etc/systemd/system/lightdm.service -> /dev/null` mask via
+  `systemctl --root=ROOT mask lightdm.service`; state `masked`, premasked
+  `no`. With `mask=no` create no mask; state `disabled`, premasked `no`.
+- valid pre-existing top-level mask: preserve it, never unmask or run
+  `disable`, clear residual managed links (state `masked`, premasked `yes`);
+  this also applies when `mask=no` (never create or delete an upstream mask).
+- package and unit absent: no enable links/mask may remain; state `absent`,
+  premasked `no`.
+- `kiosk=no`: no writes; state `unchanged`, premasked reflects the existing
+  mask; `default.target`, linger and user-manager ordering are untouched;
+  verification exits nonzero on a state/premasked mismatch.
+- Debian trixie's package-managed SysV layout: `/etc/init.d/lightdm` (regular
+  executable with LSB `Provides: lightdm`, `DAEMON=/usr/sbin/lightdm`,
+  `DEFAULT_DISPLAY_MANAGER_FILE=/etc/X11/default-display-manager` and
+  `start-stop-daemon`) plus `rc0..6.d/[SK]##lightdm` package links to
+  `/etc/init.d/lightdm` (Debian defaults: K01 in rc0/1/6, S30 in rc2-5) are
+  validated and
+  tracked as managed, not treated as conflicts. Because the native
+  `/usr/lib/systemd/system/lightdm.service` exists, `systemd-sysv-generator`
+  logs "Native unit ... already exists, skipping" and never overrides the
+  disabled/masked native unit; the package-owned SysV files are left in
+  place. Unknown/custom init scripts, wrong rc names/runlevels/targets,
+  non-symlink rc entries and SysV files without the installed native unit
+  fail.
+- LightDM autologin settings in `/etc/lightdm/lightdm.conf`,
+  `/etc/lightdm/lightdm.conf.d/*.conf` and vendor
+  `/usr/share/lightdm/lightdm.conf.d/*.conf` are detected and reported as
+  neutralized while LightDM is disabled/masked/absent (files are left
+  untouched so the upstream desktop image is not damaged); independent
+  TTY/serial/console autologin (getty unit/drop-in files in `/etc`, vendor
+  systemd dirs and `/run/systemd/system`, `autologin.conf`, `inittab`) stays
+  a hard conflict.
+- fatal conflicts (before any modification): malformed/missing vendor unit,
+  package/unit mismatch, non-`/dev/null` top-level `lightdm.service`
+  (regular file/symlink), runtime/temporary `/run/systemd/system` mask,
+  display-manager alias to a non-LightDM target, other enabled display
+  managers, unrecognized/nested LightDM aliases, unknown/custom SysV
+  `/etc/init.d`/`rc*.d` paths, active TTY/serial autologin configuration, and
+  strong `Wants`/`Requires` dependencies on `lightdm.service` in disable-only
+  mode (a persistent mask neutralizes them with a warning). The old
+  `find -name lightdm.service -delete` approach that removed the legitimate
+  top-level mask is gone.
+
+With `LAUNCHER_KIOSK=no` the package, platform marker, groups/rules, audio
+timeout, update lock and per-user link are installed but LightDM,
+`default.target`, linger and the user-manager ordering are left alone, so
+APPLaunch starts only after the launcher user logs in. `LaunchWizard` is
+installed by the package but its service is not enabled and no Pi OOBE marker
+is written: it is the Raspberry Pi OOBE (`raspi-config`, `piwiz`,
+`rpi-first-boot-wizard`), and UNO Q keeps Arduino's user/first-boot setup
+(no `LaunchWizard.service`, `run-oobe`/`run-keyboard-guide`, `piwiz`,
+`99-cardputerzero-firstboot.conf`/`50-launchwizard-autologin.conf` or
+`userconfig`).
 
 The launcher's hardware discovery uses the compiled `cpos` defaults: the SPI
 keyboard node, `/dev/fb_lcd` (the `99-cardputerq-lcd.rules` symlink for
@@ -507,14 +692,23 @@ keyboard node, `/dev/fb_lcd` (the `99-cardputerq-lcd.rules` symlink for
 expander. Those exist only under the merged DTB from stages 25/26; the stock
 boot entry does not provide CardputerQ display/input.
 
-**Provenance and reruns.** The stage appends the `LAUNCHER_*` keys to
-`/etc/buildinfo` (keeping the `LAUNCHER_ADB_*` keys from the chroot
-installer), replacing only the keys this stage owns so `--only 27-launcher`
-is idempotent. The home mount is unmounted before `chroot_teardown`; cleanup
-checks that no home/rootfs/bind mount survived and fails the stage if one
-leaked, and failed mounts/packages trigger the EXIT cleanup. The home
-partition is never reformatted and its UUID is not changed. Stage 30 cleans
-only the rootfs; the home partition keeps its content and link.
+**Provenance and reruns.** The host script and the chroot installer use
+`lib/buildinfo.sh` (`buildinfo_compose`) to replace only the keys they own:
+the installer owns `LAUNCHER_PLATFORM`, `LAUNCHER_LIGHTDM_STATE`,
+`LAUNCHER_LIGHTDM_PREMASKED`, `LAUNCHER_ADBD_*` and
+`LAUNCHER_ADB_KEYS_*`; the host script owns `LAUNCHER_PACKAGE`,
+`LAUNCHER_VERSION`, `LAUNCHER_SHA256`, `LAUNCHER_SOURCE`, `LAUNCHER_REPO`,
+`LAUNCHER_COMMIT`, `LAUNCHER_USER`, `LAUNCHER_KIOSK` and
+`LAUNCHER_MASK_LIGHTDM`. The old `awk '!/^LAUNCHER_ADB_/'` bug that left
+`LAUNCHER_ADBD_*` duplicates on rerun is fixed, and `verify-launcher.sh` /
+`verify-driver.sh` reject duplicate keys. After the chroot run the host
+script removes the staging directory and fails if the installer left its
+private work directory, ADB guard, or a missing/invalid platform marker. The
+home mount is unmounted before `chroot_teardown`; cleanup checks that no
+home/rootfs/bind mount survived and fails the stage if one leaked, and failed
+mounts/packages trigger the EXIT cleanup. The home partition is never
+reformatted and its UUID is not changed. Stage 30 cleans only the rootfs; the
+home partition keeps its content and link.
 
 ## Why not modify the ext4 with libguestfs?
 
@@ -546,8 +740,16 @@ virt-customize -a work/upstream/*/disk-sdcard.img2 --copy-in ./file:/opt/
   checks its UUID; the ESP boot files are left in place.
 - `27-launcher` runs after `26-efi-boot` and modifies the rootfs, the home
   partition (`disk-sdcard.img3`, for the per-user enable link) and
-  `/etc/buildinfo`. It runs before `30-clean`; stage 30 does not clean the home
-  partition or change its UUID. The host-side launcher source/build state
+  `/etc/buildinfo`. It creates the platform marker, Q groups/rules/audio
+  drop-in, update lock and LightDM mask in the rootfs, keeps `/tmp` at 1777
+  and removes its private staging directory; the installer removes its
+  private work directory and ADB guard. Debian's package-managed SysV files
+  and LightDM autologin configs are left in place (native unit + mask still
+  governs boot) and recorded by the state machine/verifier. It runs before
+  `30-clean`; stage 30
+  removes `/tmp` contents without changing the directory mode, does not clean
+  the home partition and does not change its UUID. The host-side launcher
+  source/build state
   lives in `work/launcher-src`, and its SDK/third-party download cache lives in
   `cache/launcher-github-source` (both ignored by git; `--clean` keeps
   `cache/`).
@@ -560,7 +762,8 @@ virt-customize -a work/upstream/*/disk-sdcard.img2 --copy-in ./file:/opt/
 `tests/verify-image.sh` checks:
 
 - artifact checksum against the sidecar,
-- `disk-sdcard.img2` is still present in the tar,
+- `disk-sdcard.img1` (ESP), `disk-sdcard.img2` (rootfs) and
+  `disk-sdcard.img3` (home) are still present in the tar,
 - `info.json` references the artifact and has a sha256,
 - `e2fsck -fn` on the extracted rootfs (when `work/upstream` exists).
 
@@ -586,49 +789,112 @@ and checks the CardputerZeroQ installation:
   `m5io_hubdev.py`, `m5io_hub_ota.py` and `cardputerzeroq-boot-mode`,
 - `PRODUCT`, `UPSTREAM_VERSION`, `CPQ_REPO`, `CPQ_COMMIT`, `CPQ_KVERS`,
   `CPQ_PATCHES`, `CPQ_EFI_DTB`, `CPQ_EFI_ENTRY`, `CPQ_BOOT_TIMEOUT` and
-  `CPQ_STOCK_ENTRY` in `/etc/buildinfo`,
+  `CPQ_STOCK_ENTRY` in `/etc/buildinfo`, with no duplicate keys,
 - unless `CPQ_KEEP_BUILD_DEPS=yes`, that no `gcc`/`linux-headers-*` packages
   remain in dpkg status; leftover apt caches/lists are informational warnings.
 
-Both `verify-driver.sh` and `verify-efi.sh` skip cleanly when `CPQ_ENABLE` is
-not `yes`. `tests/size-report.sh` adds a `## CardputerZeroQ` section listing
+`verify-driver.sh`, `verify-launcher.sh` and `verify-efi.sh` fail by default
+when their stage is disabled (`CPQ_ENABLE`/`LAUNCHER_ENABLE` not `yes`), so a
+skipped product stage cannot look verified; `--allow-disabled` or
+`VERIFY_ALLOW_DISABLED=1` is required for an intentional skip.
+`tests/size-report.sh` adds a `## CardputerZeroQ` section listing
 the driver modules under `extra/` and `updates/`, `/lib/firmware` firmware,
 DT overlays, udev rules, key userspace files and `/etc/buildinfo` lines, plus
-an `## APPLaunch launcher` section (launcher buildinfo/files and the home
-partition link) and an `## EFI boot` section with `loader.conf`, entries,
+an `## APPLaunch launcher` section (launcher buildinfo/files, platform
+marker, Q groups, update lock, LightDM/default-target links, LaunchWizard/Pi
+marker absence, `/tmp` mode and the home partition link), and an
+`## EFI boot` section with `loader.conf`, entries,
 `qrb2210-arduino-imola*` DTBs, merged-DTB `fdtget` properties, the boot-mode
 script and the `CPQ_EFI_*` buildinfo lines.
 
 `tests/verify-launcher.sh` mounts the rootfs and home images read-only (needs
 root) and checks:
 
-- the `applaunch` package is installed/configured at `LAUNCHER_VERSION` with
-  `Architecture: arm64`, and `xdg-user-dirs` is present;
+- the `applaunch` package is installed at `LAUNCHER_VERSION` with
+  `Architecture: arm64`, held (`Status: hold ok installed`), and
+  `xdg-user-dirs` is present;
 - `/usr/share/APPLaunch/bin/M5CardputerZero-APPLaunch` and `LaunchWizard` are
   executable, the `APPLaunch.service` user unit exists with the expected
   `ExecStart`, and no global `/etc/systemd/user` symlink for APPLaunch.service
   exists (a stale system-level APPLaunch service/link under `/etc/systemd/system`
   is also removed by the stage and rejected by verification);
+- `/etc/applaunch/platform` is a root:root 0644 regular file in a root:root
+  0755 `/etc/applaunch`, with exactly `cardputerq` or `cardputerq\n` (NUL/CRLF
+  and extra lines rejected);
+- Q permissions: `cpq-network`/`cpq-rfkill` exist and contain only the
+  launcher user; `arduino` is in `audio`/`video`/`input`/`gpiod`; the polkit
+  rule has the four NetworkManager actions for `cpq-network`, the rfkill rule
+  sets `/dev/rfkill` to `cpq-rfkill` 0660, and `/etc`, `/run` and vendor
+  `/usr/lib/udev/rules.d` are scanned: earlier rfkill rules are reported as
+  overridden while a later GROUP/MODE rule fails verification;
+- `cpq-audio-gpio.service` has the `TimeoutStartSec=30s` drop-in and its
+  `multi-user.target.wants` link (required in kiosk mode);
 - the rootfs `/home/<user>` mountpoint directory remains in place and its
   `/etc/fstab` UUID matches the home image's filesystem UUID;
 - the per-user enable link exists on the home image at
   `.config/systemd/user/default.target.wants/APPLaunch.service`, points at
   `/usr/lib/systemd/user/APPLaunch.service` and is owned by UID/GID 1000;
-- kiosk mode: linger for `LAUNCHER_USER` exists, `default.target` points at
-  `multi-user.target`, LightDM is not enabled, and
-  `user@1000.service.d/10-cardputerzeroq.conf` orders the user manager after
-  `local-fs.target` (and `cpq-audio-gpio.service` when installed);
+  `user-service-link.sh verify` also checks the home mount root's owner and
+  every parent directory's owner/traversal and rejects escaping parent
+  symlinks;
+- kiosk mode: linger is root:root 0644, `default.target` points at
+  `multi-user.target` (absolute, bare unit name, or equivalent relative
+  target), `user@1000.service.d/10-cardputerzeroq.conf` has both
+  `After` lines and `Wants=cpq-audio-gpio.service`; `lightdm-state.sh verify`
+  accepts only the exact top-level `lightdm.service -> /dev/null` mask for
+  `masked`/`yes`, rejects every other `lightdm.service` entry and enable link,
+  enforces `disabled`/`absent`/`unchanged` per config/buildinfo, and rejects
+  runtime masks, other display managers, unknown/custom SysV paths, TTY/serial
+  autologin and unsafe external dependencies; Debian's managed SysV layout is
+  accepted and reported, LightDM autologin is reported as neutralized, and
+  `LAUNCHER_KIOSK=no` requires `LIGHTDM_STATE=unchanged` and exits nonzero
+  on mismatch;
+- no `LaunchWizard.service` unit/link, `run-oobe`/`run-keyboard-guide`
+  markers, `piwiz` autostart, `99-cardputerzero-firstboot.conf`/
+  `50-launchwizard-autologin.conf` or Raspberry Pi `userconfig` is present;
+- `applaunch-updater.service` is masked to `/dev/null` when shipped, the
+  `applaunch` APT hold is active, and any vendor mask on normal system update
+  units is reported as a warning without being attributed to stage 27;
+- optional `--require-q-capabilities` / `VERIFY_REQUIRE_Q_CAPABILITIES=1`
+  requires the post-pin package's concrete updater guards
+  (`ConditionPathExists=!/etc/applaunch/platform` in the unit and the
+  platform-marker fail-closed branch in `/usr/libexec/applaunch-updater`);
+  it stays off by default for the current pre-Q-capability `LAUNCHER_REF`;
 - the backlight udev rule and `applaunch-power.conf` override exist,
-  `installed.deb` is present, `/var/cache/APPLaunch` is owned by 1000:1000, and
+  `installed.deb` is root:root 0600 inside root:root 0700 `updates/`,
+  `/var/cache/APPLaunch` is owned by 1000:1000, and
   CardputerZero's `cardputer-adb-hotplug` unit/links and any CardputerZero
-  `adbd.service.d` drop-in are absent; the recorded `adbd`/`/adb_keys`
-  before/after states match and the live image still reflects them;
-- `/etc/buildinfo` has the `LAUNCHER_*` keys, the version matches the package,
-  `LAUNCHER_USER`/`LAUNCHER_KIOSK` match config, the cached `installed.deb`
-  matches `LAUNCHER_SHA256`, and a source build's `LAUNCHER_COMMIT` equals
-  `LAUNCHER_REF`.
+  `adbd.service.d` drop-in are absent; recorded `adbd`/`/adb_keys` before/after
+  states match, `adbd.service` enable/mask state is consistent, and the live
+  `/adb_keys` type, owner, mode, symlink target or content hash matches;
+- `/etc/buildinfo` has no duplicate keys and carries the `LAUNCHER_*` keys
+  (including `LAUNCHER_MASK_LIGHTDM`, `LAUNCHER_PLATFORM`,
+  `LAUNCHER_LIGHTDM_STATE`/`PREMASKED`), the version matches the package,
+  `LAUNCHER_USER`/`LAUNCHER_KIOSK`/`LAUNCHER_MASK_LIGHTDM` match config, the
+  cached `installed.deb` matches `LAUNCHER_SHA256`, and a source build's
+  `LAUNCHER_COMMIT` equals `LAUNCHER_REF`;
+- `/tmp` is root:root 1777 with no stage 27 temporary files left.
 
-It skips cleanly when `LAUNCHER_ENABLE` is not `yes`.
+It fails when `LAUNCHER_ENABLE` is not `yes` unless `--allow-disabled` or
+`VERIFY_ALLOW_DISABLED=1` is passed.
+
+`tests/lint.sh` also runs `tests/fixtures.sh`, a root-free suite over
+injectable `--root` fixtures covering the LightDM state machine
+(`mask=yes/no`, pre-masked, absent, `kiosk=no` + nonzero verify failures,
+real Debian package SysV layout with rc links, custom SysV conflicts,
+top-level/wants/runtime/DM/alias conflicts, neutralized LightDM autologin vs
+fatal TTY/serial/vendor-getty autologin, external dependencies, systemctl
+failures), per-user link repair (home-owner/traversal checks, mode/content
+preservation, conflict refusal, escaping parent symlinks, in-home links,
+mount-root layout), `/tmp` 1777 preservation/private staging (including `..`
+traversal cleanup refusal), `/etc/buildinfo` replacement/deduplication,
+platform-marker valid/idempotent/no-newline/NUL/CRLF/symlink handling, and
+verifier `--allow-disabled`/`VERIFY_ALLOW_DISABLED` contracts.
+`.github/workflows/full-build.yml` runs a `LAUNCHER_MASK_LIGHTDM`
+`yes`/`no` matrix, asserts stages 25/26/27 actually executed (no SKIP or
+disabled stage) and that `LAUNCHER_LIGHTDM_STATE` is `masked`/`disabled` as
+requested, and uploads `unoq-image-mask-<yes|no>`,
+`size-report-mask-<yes|no>` and `build-log-mask-<yes|no>` artifacts.
 
 `tests/verify-efi.sh` mounts the ESP read-only (needs root; accepts an
 optional image path, default `work/upstream/*/disk-sdcard.img1`) and checks:
@@ -655,8 +921,14 @@ that the stock scheme is selectable (hold a key at boot or
 `cardputerzeroq-boot-mode driver` restores the default. With the launcher
 stage enabled, also check the 320x170 APPLaunch UI, keyboard/backlight, audio
 and battery on the CardputerQ panel, that `systemctl is-active APPLaunch`
-(user manager for UID 1000) is running without LightDM, and that Arduino's
-ADB path still works (the image does not change `adbd`).
+(user manager for UID 1000) is running with LightDM disabled/masked (no
+desktop/login), that the Q groups and polkit/rfkill/audio rules work without
+an interactive login, that `applaunch` is held and the self-updater masked,
+that no `LaunchWizard` unit/Pi markers exist and `/tmp` is 1777, and that
+Arduino's ADB path and `/adb_keys` still work (the image does not change
+`adbd`). Before that, confirm on the built image that
+`LAUNCHER_LIGHTDM_STATE` is `masked` or `disabled` as requested and that
+`/etc/applaunch/platform` is present with the expected ownership/mode.
 
 ## Future work
 
@@ -664,10 +936,16 @@ ADB path still works (the image does not change `adbd`).
 - Sign artifacts (`minisign`/`cosign`) and publish a signed `info.json`.
 - Add a `tests/hardware/` checklist and a LAVA/labgrid job.
 - A `--diff` mode that reports packages/files that differ from upstream.
-- Adapt/decide on LaunchWizard OOBE for UNO Q, port any CardputerZero audio
-  tuning (rtkit/rtl limits/WirePlumber default volume) that hardware testing
-  shows is needed, and consider `fbcon=map:off` in the CPQ boot entry if the
-  kernel console paints over the launcher.
+- Decide separately whether UNO Q should ever get a LaunchWizard OOBE (it
+  would need a dedicated review of factory account detection, storage
+  expansion, keyboard guide, display handoff and Pi-marker separation),
+  port any CardputerZero audio tuning (rtkit/rtl limits/WirePlumber default
+  volume) that hardware testing shows is needed, and consider
+  `fbcon=map:off` in the CPQ boot entry if the kernel console paints over the
+  launcher.
+- Revisit the Q update path (compatibility/rollback marker, trusted package
+  verification and a tested OTA flow) before lifting the first-release APT
+  hold / updater mask.
 - If kernel updates are needed, add a stage that regenerates the U-Boot
   `boot.img` and DTB together with the rootfs.
 - MCU firmware (App/IAP/OTA) flashing and the spidev boot mode remain

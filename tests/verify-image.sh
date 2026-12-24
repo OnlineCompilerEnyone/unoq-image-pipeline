@@ -2,7 +2,7 @@
 #
 # Verify a repacked artifact without extracting it fully:
 #   - checksum matches the .sha256 sidecar
-#   - the tar still contains the rootfs and home partition images
+#   - the tar still contains the ESP, rootfs and home partition images
 #   - info.json (if present) points at this file with the same sha256
 #   - the rootfs/home ext4 images are clean (when work/upstream is available)
 #
@@ -42,6 +42,13 @@ grep -q "/${ROOTFS_PARTITION}$" "$listing" ||
         echo "rootfs partition not found in archive" >&2
         exit 1
     }
+if [ -n "${ESP_PARTITION:-}" ]; then
+    grep -q "/${ESP_PARTITION}$" "$listing" ||
+        {
+            echo "ESP partition not found in archive: $ESP_PARTITION" >&2
+            exit 1
+        }
+fi
 if [ -n "${HOME_PARTITION:-}" ]; then
     grep -q "/${HOME_PARTITION}$" "$listing" ||
         {

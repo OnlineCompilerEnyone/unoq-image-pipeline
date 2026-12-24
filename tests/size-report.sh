@@ -74,6 +74,7 @@ report="$DIST_DIR/size-report.txt"
     dumpe2fs -h "$img" 2>/dev/null |
         grep -E '^(Filesystem volume name|Filesystem UUID|Block count|Free blocks|Block size|Inode count|Filesystem features):'
     df -h "$MNT" | tail -1
+    echo "rootfs sha256: $(sha256sum "$img" 2>/dev/null | awk '{print $1}')"
 
     echo
     echo "## top-level directories (du -xhd1)"
@@ -162,8 +163,13 @@ report="$DIST_DIR/size-report.txt"
         usr/share/APPLaunch/bin/LaunchWizard \
         usr/lib/systemd/user/APPLaunch.service \
         etc/systemd/system/user@1000.service.d/10-cardputerzeroq.conf \
+        etc/systemd/system/cpq-audio-gpio.service.d/40-cpq-timeout.conf \
         etc/udev/rules.d/10-cardputerzeroq-backlight.rules \
+        etc/udev/rules.d/70-cardputerq-rfkill.rules \
+        etc/polkit-1/rules.d/49-cpq-network.rules \
         etc/tmpfiles.d/applaunch-power.conf \
+        etc/applaunch/platform \
+        var/lib/systemd/linger/arduino \
         var/cache/APPLaunch/updates/installed.deb; do
         if [ -e "$MNT/$rel" ]; then
             size="$(stat -Lc '%s' "$MNT/$rel" 2>/dev/null || echo '?')"
@@ -172,6 +178,92 @@ report="$DIST_DIR/size-report.txt"
             printf 'missing %8s  %s\n' '-' "$rel"
         fi
     done | sort -k3 || true
+    echo "-- platform marker"
+    if [ -f "$MNT/etc/applaunch/platform" ]; then
+        printf 'content=%s owner=%s mode=%s\n' \
+            "$(tr -d '\n' <"$MNT/etc/applaunch/platform" 2>/dev/null || true)" \
+            "$(stat -c '%u:%g' "$MNT/etc/applaunch/platform" 2>/dev/null || echo '?')" \
+            "$(stat -c '%a' "$MNT/etc/applaunch/platform" 2>/dev/null || echo '?')"
+    else
+        echo "missing /etc/applaunch/platform"
+    fi
+    echo "-- Q groups (audio video input gpiod cpq-network cpq-rfkill)"
+    if [ -f "$MNT/etc/group" ]; then
+        awk -F: '$1 == "audio" || $1 == "video" || $1 == "input" || $1 == "gpiod" ||
+                 $1 == "cpq-network" || $1 == "cpq-rfkill" {
+                     printf "%s gid=%s members=%s\n", $1, $3, $4
+                 }' "$MNT/etc/group" | sort
+    else
+        echo "missing /etc/group"
+    fi
+    echo "-- update lock"
+    if [ -f "$MNT/var/lib/dpkg/status" ]; then
+        awk 'BEGIN { RS = "" } index($0, "Package: applaunch\n") == 1 {
+                 n = split($0, lines, "\n")
+                 for (i = 1; i <= n; i++) if (lines[i] ~ /^Status: /) print lines[i]
+                 exit
+             }' "$MNT/var/lib/dpkg/status"
+    else
+        echo "missing /var/lib/dpkg/status"
+    fi
+    for rel in etc/systemd/system/applaunch-updater.service \
+        etc/systemd/system/applaunch-apps-updater.service \
+        etc/systemd/system/applaunch-apt-update.service; do
+        if [ -L "$MNT/$rel" ]; then
+            printf '%s -> %s\n' "$rel" "$(readlink "$MNT/$rel")"
+        elif [ -e "$MNT/$rel" ]; then
+            printf '%s (regular file)\n' "$rel"
+        else
+            printf '%s absent\n' "$rel"
+        fi
+    done
+    echo "-- LightDM targets and links"
+    for rel in etc/systemd/system/lightdm.service \
+        etc/systemd/system/display-manager.service \
+        etc/systemd/system/default.target; do
+        if [ -L "$MNT/$rel" ]; then
+            printf '%s -> %s\n' "$rel" "$(readlink "$MNT/$rel")"
+        elif [ -e "$MNT/$rel" ]; then
+            printf '%s (regular file)\n' "$rel"
+        else
+            printf '%s absent\n' "$rel"
+        fi
+    done
+    if [ -d "$MNT/etc/systemd/system" ]; then
+        find "$MNT/etc/systemd/system" -mindepth 1 -maxdepth 2 -type l \
+            \( -name 'lightdm.service' -o -name 'display-manager.service' \
+            -o -name 'applaunch-updater.service' \) -printf '%P -> %l\n' 2>/dev/null |
+            sort || true
+    fi
+    echo "-- LaunchWizard and Raspberry Pi OOBE markers"
+    for rel in \
+        etc/systemd/system/LaunchWizard.service \
+        usr/lib/systemd/system/LaunchWizard.service \
+        etc/systemd/system/multi-user.target.wants/LaunchWizard.service \
+        var/lib/LaunchWizard/run-oobe \
+        var/lib/LaunchWizard/run-keyboard-guide \
+        var/lib/applaunch/run-oobe \
+        etc/xdg/autostart/piwiz.desktop \
+        etc/lightdm/lightdm.conf.d/99-cardputerzero-firstboot.conf \
+        etc/lightdm/lightdm.conf.d/50-launchwizard-autologin.conf \
+        etc/systemd/system/userconfig.service \
+        usr/lib/systemd/system/userconfig.service \
+        usr/lib/userconf-pi/userconf; do
+        if [ -e "$MNT/$rel" ] || [ -L "$MNT/$rel" ]; then
+            printf 'present %s\n' "$rel"
+        else
+            printf 'absent  %s\n' "$rel"
+        fi
+    done
+    echo "-- /tmp"
+    if [ -d "$MNT/tmp" ]; then
+        stat -c '%u:%g %a %F' "$MNT/tmp" 2>/dev/null || true
+        find "$MNT/tmp" -mindepth 1 -maxdepth 1 \
+            \( -name 'unoq-launcher*' -o -name 'unoq-applaunch*' -o -name 'unoq-adb-guard' \) \
+            -printf 'leftover %f\n' 2>/dev/null | sort || true
+    else
+        echo "missing /tmp"
+    fi
     if [ -n "${HOME_MNT:-}" ]; then
         echo "-- home partition: $(basename "$home_img")"
         ls -lh "$home_img" 2>/dev/null || true

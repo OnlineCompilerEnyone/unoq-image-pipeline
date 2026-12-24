@@ -32,6 +32,8 @@ set -euo pipefail
 source "$REPO_ROOT/lib/common.sh"
 # shellcheck source=../../lib/chroot.sh
 source "$REPO_ROOT/lib/chroot.sh"
+# shellcheck source=../../lib/buildinfo.sh
+source "$REPO_ROOT/lib/buildinfo.sh"
 source_state "$WORK_DIR/upstream.env"
 source_state "$WORK_DIR/image.env"
 
@@ -40,7 +42,7 @@ if [ "${CPQ_ENABLE:-yes}" != "yes" ]; then
     exit 0
 fi
 
-require_cmd git mount umount chroot mountpoint
+require_cmd git mount umount chroot mountpoint awk install
 [ -n "${CPQ_REPO_URL:-}" ] || die "CPQ_REPO_URL is not set"
 [ -n "${CPQ_REF:-}" ] || die "CPQ_REF is not set"
 
@@ -149,12 +151,16 @@ MERGED_DTB="$BUILD_DIR/efi/qrb2210-arduino-imola-cardputerzeroq.dtb"
 "${SUDO[@]}" rm -rf "$MNT$BUILD_DIR"
 
 log "Recording driver provenance in /etc/buildinfo"
-{
-    printf 'CPQ_REPO=%s\n' "$CPQ_REPO_URL"
-    printf 'CPQ_COMMIT=%s\n' "$CPQ_COMMIT"
-    printf 'CPQ_KVERS=%s\n' "$KVERS"
-    printf 'CPQ_PATCHES=%s\n' "$PATCH_LIST"
-} | "${SUDO[@]}" tee -a "$MNT/etc/buildinfo" >/dev/null
+# Replace only the keys this stage owns so reruns never append duplicates,
+# while preserving CPQ_EFI_* (stage 26) and other stages' keys.
+BUILDINFO_TMP="$WORK_DIR/buildinfo.tmp"
+buildinfo_compose "$MNT/etc/buildinfo" "$BUILDINFO_CPQ_DRIVER_DROP" \
+    "CPQ_REPO=$CPQ_REPO_URL" \
+    "CPQ_COMMIT=$CPQ_COMMIT" \
+    "CPQ_KVERS=$KVERS" \
+    "CPQ_PATCHES=$PATCH_LIST" >"$BUILDINFO_TMP"
+"${SUDO[@]}" install -m 0644 "$BUILDINFO_TMP" "$MNT/etc/buildinfo"
+rm -f "$BUILDINFO_TMP"
 
 "${SUDO[@]}" sync
 chroot_teardown "$MNT"

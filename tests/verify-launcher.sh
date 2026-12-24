@@ -4,33 +4,104 @@
 # Loop-mounts the rootfs and home images read-only, so this must run as root
 # (in CI: `sudo ./tests/verify-launcher.sh`).
 #
-# Usage: ./tests/verify-launcher.sh [ROOTFS_IMAGE]
+# Usage: ./tests/verify-launcher.sh [--allow-disabled] [--require-q-capabilities] [ROOTFS_IMAGE]
+#
+# If LAUNCHER_ENABLE != yes in config/build.conf, verification fails unless
+# --allow-disabled (or VERIFY_ALLOW_DISABLED=1) is given explicitly: a skipped
+# product stage must not look like a passing verification.
+#
+# --require-q-capabilities (or VERIFY_REQUIRE_Q_CAPABILITIES=1) additionally
+# requires the installed package to carry the concrete CardputerQ updater
+# guards (updater service ConditionPathExists=!/etc/applaunch/platform and the
+# updater script's platform-marker fail-closed branch). It is off by default
+# because the current LAUNCHER_REF pin predates those package changes.
 #
 # Checks:
 #   - the applaunch package is installed at the pinned LAUNCHER_VERSION and
-#     architecture arm64
+#     architecture arm64, and is held (Status: hold ok installed) for the Q
+#     first-release APT lock; xdg-user-dirs is installed
 #   - /usr/share/APPLaunch/bin/M5CardputerZero-APPLaunch and LaunchWizard are
-#     executable; the APPLaunch user unit exists
+#     executable; the APPLaunch user unit exists; no global or system-level
+#     APPLaunch.service enable link exists
 #   - the per-user enable link lives on the separate home partition
 #     (/home/<LAUNCHER_USER>/.config/systemd/user/default.target.wants) and is
-#     owned by UID 1000; no global user enable exists
+#     owned by UID 1000; the home mount root and parent chain are
+#     owned/traversable and any parent symlinks stay inside the home
+#     (user-service-link.sh verify)
 #   - the rootfs keeps /home/<user> as a directory and its /etc/fstab entry
 #     matches the home image UUID
-#   - kiosk mode: linger is enabled, default.target is multi-user.target,
-#     LightDM is not enabled, user@1000 orders after local-fs and the audio
-#     GPIO service
-#   - backlight udev rule, applaunch-power tmpfiles override and the
-#     installed.deb rollback copy are present; CardputerZero's ADB hotplug
-#     unit is not enabled; Arduino's adbd enable state and /adb_keys presence
-#     are unchanged from before the package install
-#   - /etc/buildinfo carries the LAUNCHER_* provenance keys (including the
-#     ADB before/after states)
+#   - the image-owned platform marker /etc/applaunch/platform is root:root
+#     0644 in a root:root 0755 directory containing exactly cardputerq or
+#     cardputerq\n (NUL/CRLF rejected)
+#   - Q permission model: cpq-network/cpq-rfkill groups contain only the
+#     launcher user; arduino is in audio/video/input/gpiod; the dedicated
+#     polkit rule (four NetworkManager actions) and rfkill udev rule exist
+#     with the expected content, and /etc, /run and vendor udev rules are
+#     checked for later GROUP/MODE overrides; cpq-audio-gpio.service has the
+#     TimeoutStartSec=30s drop-in and its multi-user.target wants link
+#   - kiosk mode (LAUNCHER_KIOSK=yes): linger exists (root:root 0644),
+#     default.target is multi-user.target (absolute or equivalent relative
+#     target), user@1000 orders after local-fs and
+#     cpq-audio-gpio (After + Wants), and the LightDM state machine's final
+#     state matches buildinfo/config: exact top-level
+#     /etc/systemd/system/lightdm.service -> /dev/null mask when masked,
+#     no other lightdm.service link, no display-manager alias, no runtime
+#     LightDM path, no unknown/custom SysV path, no other display manager;
+#     Debian's package-managed SysV layout and LightDM autologin configs are
+#     recorded/neutralized, while TTY/serial autologin is rejected;
+#     LAUNCHER_KIOSK=no requires LIGHTDM_STATE=unchanged
+#   - LaunchWizard.service unit/links, LaunchWizard Pi markers, piwiz
+#     autostart, 99-cardputerzero/50-launchwizard LightDM configs and
+#     Raspberry Pi userconfig are absent on UNO Q
+#   - update lock: applaunch is held and applaunch-updater.service (the unit
+#     that touches applaunch) is masked to /dev/null when shipped; stage 27
+#     masks no normal system update units (vendor masks are reported as warnings)
+#   - optional --require-q-capabilities: the package's updater service/script
+#     carry the Q platform-marker fail-closed guards
+#   - CardputerZero's ADB hotplug unit/links and adbd drop-in are absent;
+#     Arduino's adbd enable state is consistent and /adb_keys (type, owner,
+#     mode, target/content) matches the recorded before/after state
+#   - /etc/buildinfo has no duplicate keys and carries the expected
+#     LAUNCHER_* provenance (including platform, LightDM state/premasked and
+#     the ADB before/after states); cached installed.deb is root:root 0600 in
+#     a root:root 0700 updates/ directory and matches LAUNCHER_SHA256
+#   - /tmp is root:root 1777 with no stage 27 temporary files left behind
 #
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 # shellcheck source=../config/build.conf
 source config/build.conf
+# shellcheck source=../lib/buildinfo.sh
+source lib/buildinfo.sh
+# shellcheck source=../lib/rootpath.sh
+source lib/rootpath.sh
+
+ALLOW_DISABLED=0
+case "${VERIFY_ALLOW_DISABLED:-0}" in
+    1 | yes | true) ALLOW_DISABLED=1 ;;
+esac
+REQUIRE_Q_CAPABILITIES=0
+case "${VERIFY_REQUIRE_Q_CAPABILITIES:-0}" in
+    1 | yes | true) REQUIRE_Q_CAPABILITIES=1 ;;
+esac
+ARGS=()
+for arg in "$@"; do
+    case "$arg" in
+        --allow-disabled) ALLOW_DISABLED=1 ;;
+        --require-q-capabilities) REQUIRE_Q_CAPABILITIES=1 ;;
+        -h | --help)
+            echo "usage: $0 [--allow-disabled] [--require-q-capabilities] [ROOTFS_IMAGE]"
+            exit 0
+            ;;
+        --*)
+            echo "unknown option: $arg" >&2
+            exit 2
+            ;;
+        *) ARGS+=("$arg") ;;
+    esac
+done
+set -- "${ARGS[@]}"
 
 WORK_DIR="${WORK_DIR:-work}"
 CACHE_DIR="${CACHE_DIR:-cache}"
@@ -38,11 +109,38 @@ ROOTFS_PARTITION="${ROOTFS_PARTITION:-disk-sdcard.img2}"
 HOME_PARTITION="${HOME_PARTITION:-disk-sdcard.img3}"
 LAUNCHER_USER="${LAUNCHER_USER:-arduino}"
 LAUNCHER_KIOSK="${LAUNCHER_KIOSK:-yes}"
+LAUNCHER_MASK_LIGHTDM="${LAUNCHER_MASK_LIGHTDM:-yes}"
+
+HELPERS_DIR="$(pwd)/stages/27-launcher"
+LIGHTDM_HELPER="$HELPERS_DIR/lightdm-state.sh"
+LINK_HELPER="$HELPERS_DIR/user-service-link.sh"
+PLATFORM_HELPER="$HELPERS_DIR/platform-marker.sh"
+STAGING_HELPER="$HELPERS_DIR/staging.sh"
 
 if [ "${LAUNCHER_ENABLE:-yes}" != "yes" ]; then
-    echo "LAUNCHER_ENABLE=${LAUNCHER_ENABLE:-} in config/build.conf; launcher is disabled, skipping verification"
-    exit 0
+    if [ "$ALLOW_DISABLED" -eq 1 ]; then
+        echo "LAUNCHER_ENABLE=${LAUNCHER_ENABLE:-} in config/build.conf; launcher verification explicitly skipped (--allow-disabled / VERIFY_ALLOW_DISABLED=1)"
+        exit 0
+    fi
+    echo "ERROR: LAUNCHER_ENABLE=${LAUNCHER_ENABLE:-} in config/build.conf; refusing to report a skipped launcher stage as verified." >&2
+    echo "Pass --allow-disabled or VERIFY_ALLOW_DISABLED=1 to skip explicitly." >&2
+    exit 1
 fi
+
+case "$LAUNCHER_KIOSK" in
+    yes | no) ;;
+    *)
+        echo "LAUNCHER_KIOSK must be yes or no, got: $LAUNCHER_KIOSK" >&2
+        exit 1
+        ;;
+esac
+case "$LAUNCHER_MASK_LIGHTDM" in
+    yes | no) ;;
+    *)
+        echo "LAUNCHER_MASK_LIGHTDM must be yes or no, got: $LAUNCHER_MASK_LIGHTDM" >&2
+        exit 1
+        ;;
+esac
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "must run as root (loop mount): sudo $0 [ROOTFS_IMAGE]" >&2
@@ -122,11 +220,62 @@ check_contains() {
     fi
 }
 
-buildinfo_val() {
-    local key="$1"
-    if [ -f "$MNT/etc/buildinfo" ]; then
-        awk -F= -v k="$key" '$1 == k { print substr($0, index($0, "=") + 1); exit }' "$MNT/etc/buildinfo"
+check_absent_rel() {
+    local rel="$1" reason="${2:-}"
+    if [ -e "$MNT/$rel" ] || [ -L "$MNT/$rel" ]; then
+        fail "unexpected file: /$rel${reason:+ ($reason)}"
+    else
+        ok "absent: /$rel"
     fi
+}
+
+# check_managed_file REL MODE: regular non-symlink root:root file with exact
+# octal mode (e.g. 644).
+check_managed_file() {
+    local rel="$1" mode="$2" path="$MNT/$1" owner actual_mode
+    if [ -L "$path" ]; then
+        fail "managed file is a symlink: /$rel"
+        return
+    fi
+    if [ ! -f "$path" ]; then
+        fail "missing managed file: /$rel"
+        return
+    fi
+    owner="$(stat -c '%u:%g' "$path" 2>/dev/null || true)"
+    actual_mode="$(stat -c '%a' "$path" 2>/dev/null || true)"
+    if [ "$owner" = "0:0" ] && [ "$actual_mode" = "$mode" ]; then
+        ok "/$rel (root:root 0$mode)"
+    else
+        fail "/$rel owner/mode is ${owner:-unknown}/${actual_mode:-unknown}, expected 0:0/0$mode"
+    fi
+}
+
+# run_helper_verify HELPER ARGS...: run a stage 27 read-only verifier and
+# fold its TSV output (`ok|fail|warn<TAB>message`) into the check counters.
+run_helper_verify() {
+    local helper="$1"
+    shift
+    local output rc level msg
+    set +e
+    output="$("$helper" verify "$@" 2>&1)"
+    rc=$?
+    set -e
+    while IFS=$'\t' read -r level msg; do
+        [ -n "$level" ] || continue
+        case "$level" in
+            ok) ok "$msg" ;;
+            fail) fail "$msg" ;;
+            warn) warn "$msg" ;;
+            *) note "$level${msg:+: $msg}" ;;
+        esac
+    done <<<"$output"
+    if [ "$rc" -ne 0 ] && ! grep -q $'^fail\t' <<<"$output"; then
+        fail "$(basename "$helper") verify failed (rc=$rc)"
+    fi
+}
+
+buildinfo_val() {
+    buildinfo_value "$MNT/etc/buildinfo" "$1"
 }
 
 MNT="$(mktemp -d)"
@@ -170,8 +319,11 @@ PKG_ARCH="$(printf '%s\n' "$APPLAUNCH_STANZA" | awk '$1 == "Architecture:" { pri
 PKG_STATUS="$(printf '%s\n' "$APPLAUNCH_STANZA" | awk '/^Status: / { sub(/^Status: /, ""); print; exit }')"
 [ -n "$PKG_VERSION" ] && ok "applaunch version: $PKG_VERSION" || fail "cannot read applaunch Version"
 [ "$PKG_ARCH" = "arm64" ] && ok "applaunch architecture: arm64" || fail "applaunch architecture: ${PKG_ARCH:-missing}"
-[ "$PKG_STATUS" = "install ok installed" ] && ok "applaunch Status: install ok installed" ||
-    fail "applaunch Status: ${PKG_STATUS:-missing}"
+if [ "$PKG_STATUS" = "hold ok installed" ]; then
+    ok "applaunch Status: hold ok installed (APT upgrade held)"
+else
+    fail "applaunch Status is '${PKG_STATUS:-missing}', expected 'hold ok installed' (apt-mark hold applaunch)"
+fi
 if [ -n "${LAUNCHER_VERSION:-}" ]; then
     if [ "$PKG_VERSION" = "$LAUNCHER_VERSION" ]; then
         ok "applaunch version matches LAUNCHER_VERSION ($LAUNCHER_VERSION)"
@@ -215,18 +367,39 @@ else
     ok "APPLaunch.service is not enabled globally"
 fi
 if [ -e "$MNT/etc/systemd/system/APPLaunch.service" ] ||
-   [ -L "$MNT/etc/systemd/system/APPLaunch.service" ] ||
-   [ -n "$(find "$MNT/etc/systemd/system" -type l -name 'APPLaunch.service' -print -quit 2>/dev/null)" ]; then
+    [ -L "$MNT/etc/systemd/system/APPLaunch.service" ] ||
+    [ -n "$(find "$MNT/etc/systemd/system" -type l -name 'APPLaunch.service' -print -quit 2>/dev/null)" ]; then
     fail "stale system-level APPLaunch.service unit/link present under /etc/systemd/system"
 else
     ok "no system-level APPLaunch.service unit/link"
 fi
 for rel in \
-    var/cache/APPLaunch/updates/installed.deb \
     etc/tmpfiles.d/applaunch-power.conf \
     etc/udev/rules.d/10-cardputerzeroq-backlight.rules; do
     check_file "$rel"
 done
+UPDATES_DIR="$MNT/var/cache/APPLaunch/updates"
+if [ -d "$UPDATES_DIR" ] && [ ! -L "$UPDATES_DIR" ]; then
+    meta="$(stat -c '%u:%g %a' "$UPDATES_DIR" 2>/dev/null || true)"
+    if [ "$meta" = "0:0 700" ]; then
+        ok "/var/cache/APPLaunch/updates is root:root 0700"
+    else
+        fail "/var/cache/APPLaunch/updates is ${meta:-unknown}, expected 0:0 700"
+    fi
+else
+    fail "missing directory: /var/cache/APPLaunch/updates"
+fi
+INSTALLED_DEB="$UPDATES_DIR/installed.deb"
+if [ -f "$INSTALLED_DEB" ] && [ ! -L "$INSTALLED_DEB" ]; then
+    meta="$(stat -c '%u:%g %a' "$INSTALLED_DEB" 2>/dev/null || true)"
+    if [ "$meta" = "0:0 600" ]; then
+        ok "cached installed.deb is root:root 0600"
+    else
+        fail "cached installed.deb is ${meta:-unknown}, expected root:root 0600"
+    fi
+else
+    fail "missing regular file: /var/cache/APPLaunch/updates/installed.deb"
+fi
 if [ -f "$MNT/usr/lib/tmpfiles.d/applaunch-power.conf" ]; then
     ok "/usr/lib/tmpfiles.d/applaunch-power.conf"
 else
@@ -243,6 +416,179 @@ else
     cache_owner="$(stat -c '%u:%g' "$MNT/var/cache/APPLaunch" 2>/dev/null || true)"
     [ "$cache_owner" = "1000:1000" ] && ok "/var/cache/APPLaunch owned by 1000:1000" ||
         fail "/var/cache/APPLaunch owner is ${cache_owner:-unknown}, expected 1000:1000"
+fi
+
+# --- Platform marker and Q permission model --------------------------------
+
+echo "==> platform marker"
+run_helper_verify "$PLATFORM_HELPER" --root "$MNT"
+
+echo "==> Q groups and authorization"
+group_record() {
+    awk -F: -v g="$1" '$1 == g { print; exit }' "$MNT/etc/group" 2>/dev/null || true
+}
+user_primary_gid() {
+    awk -F: -v u="$1" '$1 == u { print $4; exit }' "$MNT/etc/passwd" 2>/dev/null || true
+}
+user_in_group_files() {
+    local user="$1" group="$2" rec _ _ gid members primary
+    rec="$(group_record "$group")"
+    [ -n "$rec" ] || return 1
+    IFS=: read -r _ _ gid members <<<"$rec"
+    primary="$(user_primary_gid "$user")"
+    [ -n "$gid" ] && [ "$primary" = "$gid" ] && return 0
+    case ",$members," in
+        *",$user,"*) return 0 ;;
+    esac
+    return 1
+}
+check_user_group() {
+    local group="$1" rec _ _ gid members
+    rec="$(group_record "$group")"
+    if [ -z "$rec" ]; then
+        fail "required group missing: $group"
+        return
+    fi
+    IFS=: read -r _ _ gid members <<<"$rec"
+    if user_in_group_files "$LAUNCHER_USER" "$group"; then
+        ok "$LAUNCHER_USER is in group $group"
+    else
+        fail "$LAUNCHER_USER is not in required group: $group"
+    fi
+}
+check_dedicated_group() {
+    local group="$1" rec _ _ gid members m unexpected=""
+    local -a mlist=()
+    rec="$(group_record "$group")"
+    if [ -z "$rec" ]; then
+        fail "dedicated group missing: $group"
+        return
+    fi
+    IFS=: read -r _ _ gid members <<<"$rec"
+    case "$gid" in
+        '' | *[!0-9]* | 0) fail "group $group has invalid GID: ${gid:-empty}" ;;
+        *)
+            if [ "$gid" -ge 1000 ]; then
+                warn "group $group GID $gid is not in the system range"
+            else
+                ok "group $group exists (GID $gid)"
+            fi
+            ;;
+    esac
+    IFS=, read -r -a mlist <<<"$members" || true
+    for m in "${mlist[@]}"; do
+        [ -n "$m" ] || continue
+        [ "$m" = "$LAUNCHER_USER" ] || unexpected="$unexpected $m"
+    done
+    if [ -z "$unexpected" ]; then
+        ok "group $group contains only $LAUNCHER_USER"
+    else
+        fail "group $group has unexpected member(s):$unexpected"
+    fi
+    if user_in_group_files "$LAUNCHER_USER" "$group"; then
+        ok "$LAUNCHER_USER is in dedicated group $group"
+    else
+        fail "$LAUNCHER_USER is not in dedicated group: $group"
+    fi
+}
+
+for group in audio video input gpiod; do
+    check_user_group "$group"
+done
+for group in cpq-network cpq-rfkill; do
+    check_dedicated_group "$group"
+done
+
+check_managed_file "etc/polkit-1/rules.d/49-cpq-network.rules" "644"
+for needle in \
+    'subject.isInGroup("cpq-network")' \
+    'org.freedesktop.NetworkManager.network-control' \
+    'org.freedesktop.NetworkManager.settings.modify.system' \
+    'org.freedesktop.NetworkManager.wifi.scan' \
+    'org.freedesktop.NetworkManager.enable-disable-wifi'; do
+    check_contains "etc/polkit-1/rules.d/49-cpq-network.rules" "$needle"
+done
+check_managed_file "etc/udev/rules.d/70-cardputerq-rfkill.rules" "644"
+check_contains "etc/udev/rules.d/70-cardputerq-rfkill.rules" 'SUBSYSTEM=="misc"'
+check_contains "etc/udev/rules.d/70-cardputerq-rfkill.rules" 'KERNEL=="rfkill"'
+check_contains "etc/udev/rules.d/70-cardputerq-rfkill.rules" 'GROUP="cpq-rfkill"'
+check_contains "etc/udev/rules.d/70-cardputerq-rfkill.rules" 'MODE="0660"'
+# Check effective udev rule ordering across /etc, /run and vendor dirs. udev
+# sorts rules by filename across these directories (same basename: /etc wins
+# over /run, which wins over /usr/lib). A rule after ours that sets GROUP/MODE
+# for rfkill would override cpq-rfkill 0660, so it is a verification failure;
+# earlier rules are overridden by ours and are only reported.
+OUR_RULE_NAME="70-cardputerq-rfkill.rules"
+udev_rule_matches() {
+    awk '
+        /^[[:space:]]*#/ { next }
+        /(KERNEL=="rfkill"|SUBSYSTEM=="rfkill")/ &&
+            /(GROUP|MODE)[[:space:]]*(:|\+)?[[:space:]]*=/ { found = 1 }
+        /SUBSYSTEM=="misc"/ && !/KERNEL==/ &&
+            /(GROUP|MODE)[[:space:]]*(:|\+)?[[:space:]]*=/ { found = 1 }
+        END { exit found ? 0 : 1 }
+    ' "$1" 2>/dev/null
+}
+lex_after() {
+    local sorted
+    [ "$1" != "$2" ] || return 1
+    sorted="$(printf '%s\n%s\n' "$1" "$2" | LC_ALL=C sort)"
+    [ "$sorted" = "$1"$'\n'"$2" ]
+}
+udev_dirs=("$MNT/etc/udev/rules.d" "$MNT/run/udev/rules.d" "$MNT/usr/lib/udev/rules.d")
+if [ -d "$MNT/lib/udev/rules.d" ] && [ ! -L "$MNT/lib" ]; then
+    udev_dirs+=("$MNT/lib/udev/rules.d")
+fi
+udev_earlier=0
+udev_later=0
+for dir in "${udev_dirs[@]}"; do
+    [ -d "$dir" ] || continue
+    while IFS= read -r rule; do
+        [ -f "$rule" ] || continue
+        base="${rule##*/}"
+        guest_rule="${rule#"$MNT"}"
+        if [ "$rule" = "$MNT/etc/udev/rules.d/$OUR_RULE_NAME" ]; then
+            continue
+        fi
+        udev_rule_matches "$rule" || continue
+        if [ "$base" = "$OUR_RULE_NAME" ]; then
+            warn "duplicate udev rule basename (shadowed by /etc rule): $guest_rule"
+        elif lex_after "$OUR_RULE_NAME" "$base"; then
+            fail "later udev rule may override /dev/rfkill permissions: $guest_rule (after $OUR_RULE_NAME)"
+            udev_later=$((udev_later + 1))
+        else
+            udev_earlier=$((udev_earlier + 1))
+        fi
+    done < <(find "$dir" -maxdepth 1 -type f -name '*.rules' -print 2>/dev/null | sort)
+done
+if [ "$udev_later" -eq 0 ]; then
+    ok "no later udev rule overrides $OUR_RULE_NAME (/dev/rfkill)"
+fi
+if [ "$udev_earlier" -gt 0 ]; then
+    note "$udev_earlier earlier rfkill udev rule(s) are overridden by $OUR_RULE_NAME"
+fi
+
+echo "==> audio GPIO timeout and launcher user manager ordering"
+AUDIO_UNIT="$MNT/etc/systemd/system/cpq-audio-gpio.service"
+if [ -f "$AUDIO_UNIT" ] && [ ! -L "$AUDIO_UNIT" ]; then
+    ok "/etc/systemd/system/cpq-audio-gpio.service"
+    check_managed_file "etc/systemd/system/cpq-audio-gpio.service.d/40-cpq-timeout.conf" "644"
+    check_contains "etc/systemd/system/cpq-audio-gpio.service.d/40-cpq-timeout.conf" "[Service]"
+    check_contains "etc/systemd/system/cpq-audio-gpio.service.d/40-cpq-timeout.conf" "TimeoutStartSec=30s"
+    AUDIO_WANTS="etc/systemd/system/multi-user.target.wants/cpq-audio-gpio.service"
+    if [ -L "$MNT/$AUDIO_WANTS" ] &&
+        [ "$(readlink "$MNT/$AUDIO_WANTS")" = "../cpq-audio-gpio.service" ]; then
+        ok "/$AUDIO_WANTS -> ../cpq-audio-gpio.service"
+    else
+        fail "missing or wrong /$AUDIO_WANTS (expected ../cpq-audio-gpio.service)"
+    fi
+    check_exec "usr/local/bin/cpq-audio-gpio.sh"
+else
+    if [ "$LAUNCHER_KIOSK" = yes ]; then
+        fail "cpq-audio-gpio.service is missing (required for the Q kiosk image)"
+    else
+        warn "cpq-audio-gpio.service is not installed; skipping audio timeout checks"
+    fi
 fi
 
 # --- Home partition: per-user enable link -----------------------------------
@@ -282,51 +628,162 @@ case "$FSTAB_HOME_SRC" in
         fail "unsupported /etc/fstab source for $HOME_MOUNTPOINT: $FSTAB_HOME_SRC (expected UUID=...)"
         ;;
 esac
-HOME_WANTS="$HOME_MNT/.config/systemd/user/default.target.wants/APPLaunch.service"
-if [ -L "$HOME_WANTS" ] && [ "$(readlink "$HOME_WANTS")" = "/usr/lib/systemd/user/APPLaunch.service" ]; then
-    ok "home: APPLaunch.service enabled for $LAUNCHER_USER"
-else
-    fail "home: missing per-user APPLaunch.service enable link ($HOME_WANTS)"
-fi
-if [ -L "$HOME_WANTS" ]; then
-    link_owner="$(stat -c '%u:%g' "$HOME_WANTS" 2>/dev/null || true)"
-    [ "$link_owner" = "1000:1000" ] && ok "home: enable link owned by 1000:1000" ||
-        fail "home: enable link owner is ${link_owner:-unknown}, expected 1000:1000"
-fi
+# Verify the link through the home mount: target, owner, parent chain and
+# traversal. --home / maps the mounted home partition root to the user's home.
+run_helper_verify "$LINK_HELPER" --root "$HOME_MNT" --uid 1000 --gid 1000 --home /
 
 # --- Startup / kiosk --------------------------------------------------------
 
-echo "==> startup"
+echo "==> startup and LightDM"
 if [ "$LAUNCHER_KIOSK" = "yes" ]; then
     check_file "var/lib/systemd/linger/$LAUNCHER_USER"
-    if [ -L "$MNT/etc/systemd/system/default.target" ] &&
-       [ "$(readlink "$MNT/etc/systemd/system/default.target")" = "/usr/lib/systemd/system/multi-user.target" ]; then
-        ok "default.target -> multi-user.target"
-    else
-        fail "default.target is not multi-user.target (kiosk mode)"
+    if [ -f "$MNT/var/lib/systemd/linger/$LAUNCHER_USER" ]; then
+        linger_meta="$(stat -c '%u:%g %a' "$MNT/var/lib/systemd/linger/$LAUNCHER_USER" 2>/dev/null || true)"
+        [ "$linger_meta" = "0:0 644" ] && ok "linger file is root:root 0644" ||
+            fail "linger file is ${linger_meta:-unknown}, expected 0:0 0644"
     fi
-    display_manager_target=""
-    if [ -L "$MNT/etc/systemd/system/display-manager.service" ]; then
-        display_manager_target="$(readlink "$MNT/etc/systemd/system/display-manager.service")"
+    default_target=""
+    default_target_resolved=""
+    if [ -L "$MNT/etc/systemd/system/default.target" ]; then
+        default_target="$(readlink "$MNT/etc/systemd/system/default.target")"
+        default_target_resolved="$(root_lexical_target /etc/systemd/system/default.target "$default_target" 2>/dev/null || true)"
     fi
-    case "$display_manager_target" in
-        *lightdm.service) fail "display-manager.service still points at LightDM" ;;
-        "") ok "no display-manager.service enable link" ;;
-        *) warn "display-manager.service points at non-LightDM: $display_manager_target" ;;
+    case "$default_target" in
+        multi-user.target)
+            ok "default.target -> $default_target"
+            ;;
+        *)
+            case "$default_target_resolved" in
+                /usr/lib/systemd/system/multi-user.target | /lib/systemd/system/multi-user.target)
+                    ok "default.target -> $default_target (resolves to $default_target_resolved)"
+                    ;;
+                *)
+                    fail "default.target is not multi-user.target (kiosk mode): ${default_target:-missing}"
+                    ;;
+            esac
+            ;;
     esac
-    if [ -n "$(find "$MNT/etc/systemd/system" -maxdepth 2 -type l -name 'lightdm.service' -print -quit 2>/dev/null)" ]; then
-        fail "LightDM is still enabled in /etc/systemd/system"
-    else
-        ok "LightDM is not enabled"
-    fi
     check_contains "etc/systemd/system/user@1000.service.d/10-cardputerzeroq.conf" \
         "After=local-fs.target"
-    if [ -e "$MNT/etc/systemd/system/cpq-audio-gpio.service" ]; then
-        check_contains "etc/systemd/system/user@1000.service.d/10-cardputerzeroq.conf" \
-            "After=cpq-audio-gpio.service"
-    fi
+    check_contains "etc/systemd/system/user@1000.service.d/10-cardputerzeroq.conf" \
+        "After=cpq-audio-gpio.service"
+    check_contains "etc/systemd/system/user@1000.service.d/10-cardputerzeroq.conf" \
+        "Wants=cpq-audio-gpio.service"
 else
     note "LAUNCHER_KIOSK=$LAUNCHER_KIOSK; skipping kiosk startup checks"
+fi
+
+# The LightDM helper validates the exact top-level mask, enable links,
+# aliases, runtime/SysV paths, autologin configs and other display managers;
+# kiosk=no requires state=unchanged.
+LIGHTDM_STATE_VAL="$(buildinfo_val LAUNCHER_LIGHTDM_STATE)"
+LIGHTDM_PREMASKED_VAL="$(buildinfo_val LAUNCHER_LIGHTDM_PREMASKED)"
+run_helper_verify "$LIGHTDM_HELPER" \
+    --root "$MNT" --kiosk "$LAUNCHER_KIOSK" --mask "$LAUNCHER_MASK_LIGHTDM" \
+    --state "$LIGHTDM_STATE_VAL" --premasked "$LIGHTDM_PREMASKED_VAL"
+
+# --- No LaunchWizard / Raspberry Pi OOBE markers ----------------------------
+
+echo "==> no LaunchWizard or Raspberry Pi OOBE markers"
+lw_entries="$(find "$MNT/etc/systemd/system" "$MNT/usr/lib/systemd/system" \
+    "$MNT/lib/systemd/system" -maxdepth 2 -name 'LaunchWizard.service' -print 2>/dev/null || true)"
+if [ -z "$lw_entries" ]; then
+    ok "no LaunchWizard.service unit or enable link"
+else
+    fail "LaunchWizard.service present on UNO Q: $lw_entries"
+fi
+for rel in \
+    var/lib/LaunchWizard/run-oobe \
+    var/lib/LaunchWizard/run-keyboard-guide \
+    var/lib/applaunch/run-oobe \
+    etc/xdg/autostart/piwiz.desktop \
+    etc/lightdm/lightdm.conf.d/99-cardputerzero-firstboot.conf \
+    etc/lightdm/lightdm.conf.d/50-launchwizard-autologin.conf \
+    usr/share/lightdm/lightdm.conf.d/99-cardputerzero-firstboot.conf \
+    usr/share/lightdm/lightdm.conf.d/50-launchwizard-autologin.conf \
+    etc/systemd/system/userconfig.service \
+    usr/lib/systemd/system/userconfig.service \
+    lib/systemd/system/userconfig.service \
+    etc/systemd/system/multi-user.target.wants/userconfig.service \
+    lib/systemd/system/multi-user.target.wants/userconfig.service \
+    usr/lib/userconf-pi/userconf \
+    usr/bin/piwiz \
+    usr/sbin/piwiz; do
+    check_absent_rel "$rel" "Raspberry Pi first-boot marker"
+done
+if [ -e "$HOME_MNT/.config/autostart/piwiz.desktop" ] || [ -L "$HOME_MNT/.config/autostart/piwiz.desktop" ]; then
+    fail "unexpected piwiz autostart on the home partition"
+else
+    ok "no piwiz autostart on the home partition"
+fi
+
+# --- Update lock ------------------------------------------------------------
+
+echo "==> update lock"
+UPDATER_TOP="$MNT/etc/systemd/system/applaunch-updater.service"
+updater_vendor=""
+for rel in usr/lib/systemd/system/applaunch-updater.service lib/systemd/system/applaunch-updater.service; do
+    if [ -e "$MNT/$rel" ] || [ -L "$MNT/$rel" ]; then
+        updater_vendor="$rel"
+        break
+    fi
+done
+if [ -L "$UPDATER_TOP" ]; then
+    if [ "$(readlink "$UPDATER_TOP")" = "/dev/null" ]; then
+        ok "applaunch-updater.service is masked -> /dev/null"
+    else
+        fail "applaunch-updater.service points to $(readlink "$UPDATER_TOP"), expected /dev/null"
+    fi
+elif [ -e "$UPDATER_TOP" ] || [ -d "$UPDATER_TOP" ]; then
+    fail "unexpected non-mask /etc/systemd/system/applaunch-updater.service"
+elif [ -n "$updater_vendor" ]; then
+    fail "$UPDATER_TOP is not masked though /$updater_vendor is shipped"
+else
+    note "applaunch-updater.service is not shipped; no updater mask required"
+fi
+updater_links="$(find "$MNT/etc/systemd/system" -mindepth 2 -maxdepth 2 -type l \
+    -name 'applaunch-updater.service' -print 2>/dev/null || true)"
+if [ -n "$updater_links" ]; then
+    warn "applaunch-updater.service still has enable link(s) (mask keeps it stopped): $updater_links"
+fi
+# Normal system update units must not be masked as a side effect.
+for unit in unattended-upgrades.service apt-daily.service apt-daily-upgrade.service; do
+    if [ -L "$MNT/etc/systemd/system/$unit" ] &&
+        [ "$(readlink "$MNT/etc/systemd/system/$unit")" = "/dev/null" ]; then
+        warn "normal system update unit is masked (check this is an upstream policy, not stage 27): $unit"
+    fi
+done
+ok "stage 27 does not mask normal system update units (applaunch-updater.service only)"
+
+# --- Optional Q capability package checks -----------------------------------
+
+echo "==> Q capability package checks"
+if [ "$REQUIRE_Q_CAPABILITIES" -eq 1 ]; then
+    UPDATER_SCRIPT="usr/libexec/applaunch-updater"
+    if [ -f "$MNT/$UPDATER_SCRIPT" ] && [ ! -L "$MNT/$UPDATER_SCRIPT" ]; then
+        check_exec "$UPDATER_SCRIPT"
+        check_contains "$UPDATER_SCRIPT" 'APPLAUNCH_PLATFORM_MARKER=/etc/applaunch/platform'
+        check_contains "$UPDATER_SCRIPT" 'in-app updates are disabled'
+        check_contains "$UPDATER_SCRIPT" 'refusing to update'
+    else
+        fail "missing regular executable Q-capable updater: /$UPDATER_SCRIPT"
+    fi
+    q_updater_unit=""
+    for rel in usr/lib/systemd/system/applaunch-updater.service \
+        lib/systemd/system/applaunch-updater.service; do
+        if [ -f "$MNT/$rel" ] && [ ! -L "$MNT/$rel" ]; then
+            q_updater_unit="$rel"
+            break
+        fi
+    done
+    if [ -n "$q_updater_unit" ]; then
+        ok "/$q_updater_unit"
+        check_contains "$q_updater_unit" 'ConditionPathExists=!/etc/applaunch/platform'
+    else
+        fail "Q-capable package does not ship a regular applaunch-updater.service"
+    fi
+else
+    note "Q capability package checks skipped (pass --require-q-capabilities / VERIFY_REQUIRE_Q_CAPABILITIES=1 after updating LAUNCHER_REF)"
 fi
 
 # --- Udev, tmpfiles and ADB -------------------------------------------------
@@ -337,14 +794,15 @@ check_contains "etc/udev/rules.d/10-cardputerzeroq-backlight.rules" \
 check_contains "etc/udev/rules.d/10-cardputerzeroq-backlight.rules" \
     "chgrp video"
 check_contains "etc/tmpfiles.d/applaunch-power.conf" "root gpiod"
+check_managed_file "etc/udev/rules.d/10-cardputerzeroq-backlight.rules" "644"
+check_managed_file "etc/tmpfiles.d/applaunch-power.conf" "644"
 
-if [ -e "$MNT/etc/systemd/system/cardputer-adb-hotplug.service" ] ||
-   [ -L "$MNT/etc/systemd/system/cardputer-adb-hotplug.service" ] ||
-   [ -L "$MNT/etc/systemd/system/multi-user.target.wants/cardputer-adb-hotplug.service" ] ||
-   [ -e "$MNT/etc/systemd/system/multi-user.target.wants/cardputer-adb-hotplug.service" ]; then
-    fail "CardputerZero ADB hotplug unit is installed/enabled (UNO Q uses Arduino adbd)"
+hotplug_entries="$(find "$MNT/etc/systemd/system" "$MNT/usr/lib/systemd/system" \
+    "$MNT/lib/systemd/system" -maxdepth 2 -name 'cardputer-adb-hotplug.service' -print 2>/dev/null || true)"
+if [ -n "$hotplug_entries" ]; then
+    fail "CardputerZero ADB hotplug unit/link present: $hotplug_entries"
 else
-    ok "CardputerZero ADB hotplug unit is not installed"
+    ok "CardputerZero ADB hotplug unit/links are absent"
 fi
 bad_adbd_dropin="$(grep -RIl 'cardputer' "$MNT/etc/systemd/system/adbd.service.d" 2>/dev/null || true)"
 if [ -z "$bad_adbd_dropin" ]; then
@@ -352,16 +810,192 @@ if [ -z "$bad_adbd_dropin" ]; then
 else
     fail "CardputerZero adbd.service.d drop-in present: $bad_adbd_dropin"
 fi
-if grep -q '^Package: adbd$' "$STATUS_FILE" 2>/dev/null; then
-    note "adbd package remains installed (Arduino ADB path left untouched)"
+
+# --- /adb_keys state (type, owner, mode, target/content) --------------------
+adb_state_live() {
+    local p="$MNT/adb_keys" owner mode target hash
+    if [ -L "$p" ]; then
+        owner="$(stat -c '%u:%g' -- "$p" 2>/dev/null)" || return 1
+        target="$(readlink -- "$p" 2>/dev/null)" || return 1
+        printf 'present:symlink:%s:%s\n' "$owner" "$target"
+    elif [ -f "$p" ]; then
+        owner="$(stat -c '%u:%g' -- "$p" 2>/dev/null)" || return 1
+        mode="$(stat -c '%a' -- "$p" 2>/dev/null)" || return 1
+        hash="$(sha256sum -- "$p" 2>/dev/null | awk '{print $1}')" || return 1
+        [ -n "$hash" ] || return 1
+        printf 'present:file:%s:%s:%s\n' "$owner" "$mode" "$hash"
+    elif [ -e "$p" ] || [ -d "$p" ]; then
+        owner="$(stat -c '%u:%g' -- "$p" 2>/dev/null)" || return 1
+        mode="$(stat -c '%a' -- "$p" 2>/dev/null)" || return 1
+        printf 'present:other:%s:%s\n' "$owner" "$mode"
+    else
+        printf 'absent\n'
+    fi
+}
+
+echo "==> ADB preservation"
+adbd_before="$(buildinfo_val LAUNCHER_ADBD_BEFORE)"
+adbd_after="$(buildinfo_val LAUNCHER_ADBD_AFTER)"
+adb_keys_before="$(buildinfo_val LAUNCHER_ADB_KEYS_BEFORE)"
+adb_keys_after="$(buildinfo_val LAUNCHER_ADB_KEYS_AFTER)"
+if [ -n "$adbd_before" ] && [ "$adbd_before" = "$adbd_after" ]; then
+    ok "adbd.service state unchanged before/after install: $adbd_after"
+else
+    fail "adbd.service state changed before/after install: ${adbd_before:-missing} -> ${adbd_after:-missing}"
 fi
+if [ -n "$adb_keys_before" ] && [ "$adb_keys_before" = "$adb_keys_after" ]; then
+    ok "/adb_keys state unchanged before/after install (matched hash/metadata)"
+else
+    fail "/adb_keys state changed before/after install: ${adb_keys_before:-missing} -> ${adb_keys_after:-missing}"
+fi
+
+adbd_pkg=no
+if [ -f "$STATUS_FILE" ]; then
+    adbd_stanza="$(awk 'BEGIN { RS = "" } index($0, "Package: adbd\n") == 1 { print; exit }' "$STATUS_FILE")"
+    adbd_status="$(printf '%s\n' "$adbd_stanza" | awk '/^Status: / { sub(/^Status: /, ""); print; exit }')"
+    case "$adbd_status" in
+        "install ok installed" | "hold ok installed") adbd_pkg=yes ;;
+    esac
+fi
+
+adbd_mask=no
+if [ -L "$MNT/etc/systemd/system/adbd.service" ] &&
+    [ "$(readlink "$MNT/etc/systemd/system/adbd.service")" = "/dev/null" ]; then
+    adbd_mask=yes
+fi
+adbd_enable_links="$(find "$MNT/etc/systemd/system" "$MNT/usr/lib/systemd/system" \
+    "$MNT/lib/systemd/system" -maxdepth 2 -type l -name 'adbd.service' -print 2>/dev/null |
+    while IFS= read -r link; do
+        if [ "$link" = "$MNT/etc/systemd/system/adbd.service" ] &&
+            [ "$(readlink "$link")" = "/dev/null" ]; then
+            continue
+        fi
+        printf '%s\n' "${link#"$MNT"}"
+    done || true)"
+if [ "$adbd_pkg" = yes ]; then
+    case "$adbd_after" in
+        enabled)
+            if [ -n "$adbd_enable_links" ]; then
+                ok "adbd.service is enabled ($adbd_enable_links)"
+            else
+                fail "buildinfo records adbd=enable but no adbd.service enable link exists"
+            fi
+            ;;
+        disabled)
+            if [ -n "$adbd_enable_links" ] || [ "$adbd_mask" = yes ]; then
+                fail "buildinfo records adbd=disabled but enable link/mask exists"
+            else
+                ok "adbd.service is disabled as recorded"
+            fi
+            ;;
+        masked)
+            if [ "$adbd_mask" = yes ]; then
+                ok "adbd.service is masked as recorded"
+            else
+                fail "buildinfo records adbd=masked but /etc/systemd/system/adbd.service is not -> /dev/null"
+            fi
+            ;;
+        static | indirect | generated | transient)
+            note "adbd.service state is $adbd_after"
+            ;;
+        *)
+            fail "unrecognized recorded adbd.service state: ${adbd_after:-missing}"
+            ;;
+    esac
+else
+    note "adbd package is not installed in the image; recorded adbd state: ${adbd_after:-missing}"
+    if [ -n "$adbd_enable_links" ] || [ "$adbd_mask" = yes ]; then
+        warn "adbd.service link/mask exists although the adbd package is not installed"
+    fi
+fi
+
+live_adb="$(adb_state_live 2>/dev/null || true)"
+if [ -n "$live_adb" ] && [ "$live_adb" = "$adb_keys_after" ]; then
+    ok "/adb_keys live state matches recorded after state ($live_adb)"
+else
+    fail "/adb_keys live state '${live_adb:-unreadable}' != recorded after state '${adb_keys_after:-missing}'"
+fi
+case "$live_adb" in
+    absent)
+        if [ -e "$MNT/adb_keys" ] || [ -L "$MNT/adb_keys" ]; then
+            fail "/adb_keys exists although state is absent"
+        else
+            ok "/adb_keys type: absent"
+        fi
+        ;;
+    present:file:*)
+        rest="${live_adb#present:file:}"
+        uid="${rest%%:*}"
+        rest="${rest#*:}"
+        gid="${rest%%:*}"
+        rest="${rest#*:}"
+        mode="${rest%%:*}"
+        sha="${rest#*:}"
+        if [ -f "$MNT/adb_keys" ] && [ ! -L "$MNT/adb_keys" ]; then
+            ok "/adb_keys type: regular file (uid=$uid gid=$gid mode=$mode)"
+            [ "$(stat -c '%u' "$MNT/adb_keys")" = "$uid" ] &&
+                [ "$(stat -c '%g' "$MNT/adb_keys")" = "$gid" ] &&
+                ok "/adb_keys owner matches recorded state ($uid:$gid)" ||
+                fail "/adb_keys owner does not match recorded state ($uid:$gid)"
+            [ "$(stat -c '%a' "$MNT/adb_keys")" = "$mode" ] &&
+                ok "/adb_keys mode matches recorded state ($mode)" ||
+                fail "/adb_keys mode does not match recorded state ($mode)"
+            live_sha="$(sha256sum "$MNT/adb_keys" 2>/dev/null | awk '{print $1}')"
+            [ -n "$live_sha" ] && [ "$live_sha" = "$sha" ] &&
+                ok "/adb_keys content hash matches recorded state" ||
+                fail "/adb_keys content hash does not match recorded state"
+        else
+            fail "/adb_keys is not the recorded regular file"
+        fi
+        ;;
+    present:symlink:*)
+        rest="${live_adb#present:symlink:}"
+        uid="${rest%%:*}"
+        rest="${rest#*:}"
+        gid="${rest%%:*}"
+        target="${rest#*:}"
+        if [ -L "$MNT/adb_keys" ]; then
+            ok "/adb_keys type: symlink (uid=$uid gid=$gid target=$target)"
+            [ "$(stat -c '%u' "$MNT/adb_keys")" = "$uid" ] &&
+                [ "$(stat -c '%g' "$MNT/adb_keys")" = "$gid" ] &&
+                ok "/adb_keys symlink owner matches recorded state ($uid:$gid)" ||
+                fail "/adb_keys symlink owner does not match recorded state ($uid:$gid)"
+            [ "$(readlink "$MNT/adb_keys")" = "$target" ] &&
+                ok "/adb_keys symlink target matches recorded state" ||
+                fail "/adb_keys symlink target does not match recorded state"
+        else
+            fail "/adb_keys is not the recorded symlink"
+        fi
+        ;;
+    present:other:*)
+        if [ -e "$MNT/adb_keys" ] && [ ! -L "$MNT/adb_keys" ]; then
+            ok "/adb_keys exists with recorded non-file type ($live_adb)"
+        else
+            fail "/adb_keys does not match recorded non-file state ($live_adb)"
+        fi
+        ;;
+    *)
+        fail "unrecognized live /adb_keys state: ${live_adb:-empty}"
+        ;;
+esac
 
 # --- Provenance and cached package ------------------------------------------
 
 echo "==> provenance"
 check_file "etc/buildinfo"
+duplicate_keys="$(buildinfo_duplicate_keys "$MNT/etc/buildinfo")"
+if [ -z "$duplicate_keys" ]; then
+    ok "/etc/buildinfo has no duplicate keys"
+else
+    while IFS= read -r dup; do
+        [ -n "$dup" ] || continue
+        fail "/etc/buildinfo has duplicate key: $dup"
+    done <<<"$duplicate_keys"
+fi
 for key in LAUNCHER_PACKAGE LAUNCHER_VERSION LAUNCHER_SHA256 LAUNCHER_SOURCE \
     LAUNCHER_REPO LAUNCHER_COMMIT LAUNCHER_USER LAUNCHER_KIOSK \
+    LAUNCHER_MASK_LIGHTDM LAUNCHER_LIGHTDM_STATE LAUNCHER_LIGHTDM_PREMASKED \
+    LAUNCHER_PLATFORM \
     LAUNCHER_ADBD_BEFORE LAUNCHER_ADBD_AFTER \
     LAUNCHER_ADB_KEYS_BEFORE LAUNCHER_ADB_KEYS_AFTER; do
     val="$(buildinfo_val "$key")"
@@ -386,42 +1020,24 @@ if [ "$(buildinfo_val LAUNCHER_KIOSK)" = "$LAUNCHER_KIOSK" ]; then
 else
     fail "buildinfo LAUNCHER_KIOSK mismatch (expected $LAUNCHER_KIOSK)"
 fi
-
-# ADB preservation: the before/after states recorded by install-in-chroot.sh
-# must match, and the current image must still reflect the after state.
-adbd_before="$(buildinfo_val LAUNCHER_ADBD_BEFORE)"
-adbd_after="$(buildinfo_val LAUNCHER_ADBD_AFTER)"
-adb_keys_before="$(buildinfo_val LAUNCHER_ADB_KEYS_BEFORE)"
-adb_keys_after="$(buildinfo_val LAUNCHER_ADB_KEYS_AFTER)"
-if [ -n "$adbd_before" ] && [ "$adbd_before" = "$adbd_after" ]; then
-    ok "adbd.service state unchanged before/after install: $adbd_after"
+if [ "$(buildinfo_val LAUNCHER_MASK_LIGHTDM)" = "$LAUNCHER_MASK_LIGHTDM" ]; then
+    ok "buildinfo LAUNCHER_MASK_LIGHTDM matches $LAUNCHER_MASK_LIGHTDM"
 else
-    fail "adbd.service state changed before/after install: ${adbd_before:-missing} -> ${adbd_after:-missing}"
+    fail "buildinfo LAUNCHER_MASK_LIGHTDM mismatch (expected $LAUNCHER_MASK_LIGHTDM)"
 fi
-if [ -n "$adb_keys_before" ] && [ "$adb_keys_before" = "$adb_keys_after" ]; then
-    ok "/adb_keys state unchanged before/after install: $adb_keys_after"
+if [ "$(buildinfo_val LAUNCHER_PLATFORM)" = "cardputerq" ]; then
+    ok "buildinfo LAUNCHER_PLATFORM=cardputerq"
 else
-    fail "/adb_keys state changed before/after install: ${adb_keys_before:-missing} -> ${adb_keys_after:-missing}"
+    fail "buildinfo LAUNCHER_PLATFORM is not cardputerq"
 fi
-if [ "$adbd_after" = "enabled" ]; then
-    adbd_link="$(find "$MNT/etc/systemd/system" "$MNT/usr/lib/systemd/system" \
-        -maxdepth 2 -type l -name 'adbd.service' -print -quit 2>/dev/null || true)"
-    if [ -n "$adbd_link" ]; then
-        ok "adbd.service is still enabled ($adbd_link)"
-    else
-        fail "adbd.service was enabled before install but is not enabled now"
-    fi
-fi
-if [ -e "$MNT/adb_keys" ] || [ -L "$MNT/adb_keys" ]; then
-    current_adb_keys="present"
-else
-    current_adb_keys="absent"
-fi
-if [ "$current_adb_keys" = "$adb_keys_after" ]; then
-    ok "/adb_keys matches recorded after state: $current_adb_keys"
-else
-    fail "/adb_keys is ${current_adb_keys}, recorded after state ${adb_keys_after:-missing}"
-fi
+case "$LIGHTDM_STATE_VAL" in
+    disabled | masked | absent | unchanged) ok "LIGHTDM_STATE value is valid: $LIGHTDM_STATE_VAL" ;;
+    *) fail "LIGHTDM_STATE value is invalid: ${LIGHTDM_STATE_VAL:-missing}" ;;
+esac
+case "$LIGHTDM_PREMASKED_VAL" in
+    yes | no) ok "LIGHTDM_PREMASKED value is valid: $LIGHTDM_PREMASKED_VAL" ;;
+    *) fail "LIGHTDM_PREMASKED value is invalid: ${LIGHTDM_PREMASKED_VAL:-missing}" ;;
+esac
 
 EXPECTED_SHA="$(buildinfo_val LAUNCHER_SHA256)"
 if [ -n "$EXPECTED_SHA" ] && [ -f "$MNT/var/cache/APPLaunch/updates/installed.deb" ]; then
@@ -440,6 +1056,11 @@ if [ "$(buildinfo_val LAUNCHER_SOURCE)" = "source" ]; then
         fail "LAUNCHER_COMMIT $commit != pinned LAUNCHER_REF ${LAUNCHER_REF:-}"
     fi
 fi
+
+# --- /tmp -------------------------------------------------------------------
+
+echo "==> /tmp and staging leftovers"
+run_helper_verify "$STAGING_HELPER" check --root "$MNT"
 
 # --- Summary ----------------------------------------------------------------
 

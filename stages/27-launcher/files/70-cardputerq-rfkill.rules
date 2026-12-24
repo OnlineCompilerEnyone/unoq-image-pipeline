@@ -1,0 +1,5 @@
+# /dev/rfkill is shared by every radio (Wi-Fi, Bluetooth, ...). Without a
+# desktop login there is no active-seat ACL, so the launcher user needs
+# explicit write access through the dedicated cpq-rfkill group. Keep this
+# group limited to the device account; never make /dev/rfkill world-writable.
+SUBSYSTEM=="misc", KERNEL=="rfkill", GROUP="cpq-rfkill", MODE="0660"

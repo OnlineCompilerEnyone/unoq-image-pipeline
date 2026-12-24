@@ -4,7 +4,11 @@
 # image. Loop-mounts the image read-only, so this must run as root (in CI:
 # `sudo ./tests/verify-driver.sh`).
 #
-# Usage: ./tests/verify-driver.sh [ROOTFS_IMAGE]
+# Usage: ./tests/verify-driver.sh [--allow-disabled] [ROOTFS_IMAGE]
+#
+# If CPQ_ENABLE != yes in config/build.conf, verification fails unless
+# --allow-disabled (or VERIFY_ALLOW_DISABLED=1) is given explicitly: a skipped
+# product stage must not look like a passing verification.
 #
 # ROOTFS_IMAGE defaults to work/upstream/*/disk-sdcard.img2. For the boot
 # kernel (from work/upstream.env or cache/info.json, matching the pinned
@@ -36,6 +40,29 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=../config/build.conf
 source config/build.conf
+# shellcheck source=../lib/buildinfo.sh
+source lib/buildinfo.sh
+
+ALLOW_DISABLED=0
+case "${VERIFY_ALLOW_DISABLED:-0}" in
+    1 | yes | true) ALLOW_DISABLED=1 ;;
+esac
+ARGS=()
+for arg in "$@"; do
+    case "$arg" in
+        --allow-disabled) ALLOW_DISABLED=1 ;;
+        -h | --help)
+            echo "usage: $0 [--allow-disabled] [ROOTFS_IMAGE]"
+            exit 0
+            ;;
+        --*)
+            echo "unknown option: $arg" >&2
+            exit 2
+            ;;
+        *) ARGS+=("$arg") ;;
+    esac
+done
+set -- "${ARGS[@]}"
 
 WORK_DIR="${WORK_DIR:-work}"
 CACHE_DIR="${CACHE_DIR:-cache}"
@@ -169,8 +196,13 @@ vermagic_of() {
 # --- Preconditions ----------------------------------------------------------
 
 if [ "${CPQ_ENABLE:-yes}" != "yes" ]; then
-    echo "CPQ_ENABLE=${CPQ_ENABLE:-} in config/build.conf; CardputerZeroQ drivers are disabled, skipping verification"
-    exit 0
+    if [ "$ALLOW_DISABLED" -eq 1 ]; then
+        echo "CPQ_ENABLE=${CPQ_ENABLE:-} in config/build.conf; CardputerZeroQ driver verification explicitly skipped (--allow-disabled / VERIFY_ALLOW_DISABLED=1)"
+        exit 0
+    fi
+    echo "ERROR: CPQ_ENABLE=${CPQ_ENABLE:-} in config/build.conf; refusing to report a skipped driver stage as verified." >&2
+    echo "Pass --allow-disabled or VERIFY_ALLOW_DISABLED=1 to skip explicitly." >&2
+    exit 1
 fi
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -469,6 +501,7 @@ check_executable "usr/local/bin/cardputerzeroq-boot-mode"
 check_buildinfo() {
     local file="$MNT/etc/buildinfo"
     local key expected val
+    local -a duplicate_keys=()
 
     echo "==> /etc/buildinfo"
     if [ ! -f "$file" ]; then
@@ -476,6 +509,17 @@ check_buildinfo() {
         return 0
     fi
     ok "/etc/buildinfo"
+    while IFS= read -r key; do
+        [ -n "$key" ] || continue
+        duplicate_keys+=("$key")
+    done < <(buildinfo_duplicate_keys "$file")
+    if [ "${#duplicate_keys[@]}" -eq 0 ]; then
+        ok "/etc/buildinfo has no duplicate keys"
+    else
+        for key in "${duplicate_keys[@]}"; do
+            fail "/etc/buildinfo has duplicate key: $key"
+        done
+    fi
     for key in PRODUCT UPSTREAM_VERSION CPQ_REPO CPQ_COMMIT CPQ_KVERS CPQ_PATCHES \
         CPQ_EFI_DTB CPQ_EFI_ENTRY CPQ_BOOT_TIMEOUT CPQ_STOCK_ENTRY; do
         val="$(awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' \

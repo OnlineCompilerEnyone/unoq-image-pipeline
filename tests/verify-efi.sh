@@ -4,7 +4,11 @@
 # (disk-sdcard.img1). Loop-mounts the FAT ESP read-only, so this must run as
 # root (in CI: `sudo ./tests/verify-efi.sh`).
 #
-# Usage: ./tests/verify-efi.sh [ESP_IMAGE]
+# Usage: ./tests/verify-efi.sh [--allow-disabled] [ESP_IMAGE]
+#
+# If CPQ_ENABLE != yes in config/build.conf, verification fails unless
+# --allow-disabled (or VERIFY_ALLOW_DISABLED=1) is given explicitly: a skipped
+# product stage must not look like a passing verification.
 #
 # ESP_IMAGE defaults to work/upstream/*/disk-sdcard.img1. Checks:
 #   - loader/loader.conf has active `default <CPQ_EFI_ENTRY>` and
@@ -25,6 +29,27 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=../config/build.conf
 source config/build.conf
+
+ALLOW_DISABLED=0
+case "${VERIFY_ALLOW_DISABLED:-0}" in
+    1 | yes | true) ALLOW_DISABLED=1 ;;
+esac
+ARGS=()
+for arg in "$@"; do
+    case "$arg" in
+        --allow-disabled) ALLOW_DISABLED=1 ;;
+        -h | --help)
+            echo "usage: $0 [--allow-disabled] [ESP_IMAGE]"
+            exit 0
+            ;;
+        --*)
+            echo "unknown option: $arg" >&2
+            exit 2
+            ;;
+        *) ARGS+=("$arg") ;;
+    esac
+done
+set -- "${ARGS[@]}"
 
 WORK_DIR="${WORK_DIR:-work}"
 CACHE_DIR="${CACHE_DIR:-cache}"
@@ -109,8 +134,13 @@ check_fdtget() {
 # --- Preconditions ----------------------------------------------------------
 
 if [ "${CPQ_ENABLE:-yes}" != "yes" ]; then
-    echo "CPQ_ENABLE=${CPQ_ENABLE:-} in config/build.conf; CardputerZeroQ drivers are disabled, skipping EFI verification"
-    exit 0
+    if [ "$ALLOW_DISABLED" -eq 1 ]; then
+        echo "CPQ_ENABLE=${CPQ_ENABLE:-} in config/build.conf; EFI verification explicitly skipped (--allow-disabled / VERIFY_ALLOW_DISABLED=1)"
+        exit 0
+    fi
+    echo "ERROR: CPQ_ENABLE=${CPQ_ENABLE:-} in config/build.conf; refusing to report a skipped EFI stage as verified." >&2
+    echo "Pass --allow-disabled or VERIFY_ALLOW_DISABLED=1 to skip explicitly." >&2
+    exit 1
 fi
 
 if [ "$(id -u)" -ne 0 ]; then

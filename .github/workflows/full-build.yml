@@ -4,8 +4,12 @@ name: Full build (hosted runner)
 # It needs ~30 GiB free after cleanup, loop mounts, and arm64 binfmt.
 # Stage 25-cardputerzeroq builds and installs the CardputerZeroQ driver
 # stack and merges its EFI DTB; stage 26-efi-boot configures the ESP boot
-# entry; stage 27-launcher cross-builds and installs APPLaunch. verify-driver.sh,
-# verify-launcher.sh and verify-efi.sh check the result.
+# entry; stage 27-launcher cross-builds and installs APPLaunch and applies the
+# Q boot/permission/update policy. The matrix runs the whole build once with
+# LAUNCHER_MASK_LIGHTDM=yes (disable + persistent mask) and once with no
+# (disable only), asserting that stages 25/26/27 actually ran (never a SKIP)
+# and that the expected LightDM state was produced. verify-driver.sh,
+# verify-launcher.sh and verify-efi.sh check each result.
 on:
   workflow_dispatch:
   push:
@@ -19,10 +23,17 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        launcher_mask_lightdm: ["yes", "no"]
     env:
       # Faster repack for CI. Image content is unaffected; release builds
       # should use the config default (19).
       ZSTD_LEVEL: 12
+      # config/build.conf defaults this to yes and allows an environment
+      # override; the matrix covers both LightDM end states.
+      LAUNCHER_MASK_LIGHTDM: ${{ matrix.launcher_mask_lightdm }}
 
     steps:
       - uses: actions/checkout@v4
@@ -74,11 +85,38 @@ jobs:
           path: cache
           # config/build.conf pins the upstream version/sha256 and the launcher
           # ref; changing any of them produces a new cache key. cache/ also
-          # holds the launcher SDK/third-party source cache.
+          # holds the launcher SDK/third-party source cache. Both matrix jobs
+          # share this read-only upstream/SDK cache.
           key: unoq-upstream-${{ hashFiles('config/build.conf') }}
 
       - name: Build image
-        run: ./build.sh
+        run: |
+          set -o pipefail
+          ./build.sh 2>&1 | tee build.log
+
+      # Fail-fast guard: a SKIP marker, SKIP_STAGES entry or disabled stage
+      # would otherwise make the later verification steps skip cleanly.
+      - name: Assert product stages actually ran
+        run: |
+          echo "LAUNCHER_MASK_LIGHTDM=$LAUNCHER_MASK_LIGHTDM"
+          test ! -e stages/25-cardputerzeroq/SKIP
+          test ! -e stages/26-efi-boot/SKIP
+          test ! -e stages/27-launcher/SKIP
+          grep -Eq '^CPQ_ENABLE="?yes"?$' config/build.conf
+          grep -Eq '^LAUNCHER_ENABLE="?yes"?$' config/build.conf
+          grep -q '^==> 25-cardputerzeroq$' build.log
+          grep -q '^==> 26-efi-boot$' build.log
+          grep -q '^==> 27-launcher$' build.log
+          grep -q 'CardputerZeroQ drivers installed' build.log
+          grep -q 'EFI boot configured' build.log
+          grep -q 'APPLaunch .* installed' build.log
+          ! grep -Eq 'skip 27-launcher|skipping APPLaunch launcher|skipping verification' build.log
+          expected=masked
+          if [ "$LAUNCHER_MASK_LIGHTDM" = no ]; then
+            expected=disabled
+          fi
+          grep -Fq "[launcher-chroot] LightDM state: $expected" build.log
+          echo "stage 25/26/27 executed; LightDM state: $expected"
 
       - name: Verify image
         run: ./tests/verify-image.sh
@@ -90,10 +128,12 @@ jobs:
         run: sudo ./tests/verify-driver.sh
 
       # Loop-mounts the rootfs and home partition read-only and checks the
-      # applaunch package, APPLaunch user unit/enable link on the home
-      # partition, kiosk startup state and /etc/buildinfo LAUNCHER_* keys.
+      # applaunch package, platform marker, Q groups/rules/update lock,
+      # per-user enable link, LightDM state machine result, kiosk startup and
+      # /etc/buildinfo LAUNCHER_* keys.
       - name: Verify APPLaunch launcher
-        run: sudo ./tests/verify-launcher.sh
+        # Pass the matrix override explicitly: sudo normally resets env.
+        run: sudo env LAUNCHER_MASK_LIGHTDM="$LAUNCHER_MASK_LIGHTDM" ./tests/verify-launcher.sh --require-q-capabilities
 
       # Loop-mounts the ESP (disk-sdcard.img1) read-only and checks
       # loader.conf, the CardputerZeroQ boot entry and merged DTB, and the
@@ -103,6 +143,17 @@ jobs:
 
       - name: Image size report
         run: sudo ./tests/size-report.sh
+
+      - name: Assert buildinfo LightDM provenance matches request
+        run: |
+          expected=masked
+          if [ "$LAUNCHER_MASK_LIGHTDM" = no ]; then
+            expected=disabled
+          fi
+          grep -Fq "LAUNCHER_LIGHTDM_STATE=$expected" dist/size-report.txt
+          grep -Fq "LAUNCHER_MASK_LIGHTDM=$LAUNCHER_MASK_LIGHTDM" dist/size-report.txt
+          grep -Fq 'LAUNCHER_PLATFORM=cardputerq' dist/size-report.txt
+          echo "buildinfo LightDM state matches request: $expected"
 
       - name: Show result
         run: |
@@ -121,7 +172,7 @@ jobs:
       - name: Upload image artifact
         uses: actions/upload-artifact@v4
         with:
-          name: unoq-image
+          name: unoq-image-mask-${{ matrix.launcher_mask_lightdm }}
           path: |
             dist/*.tar.zst
             dist/info.json
@@ -135,7 +186,16 @@ jobs:
       - name: Upload size report
         uses: actions/upload-artifact@v4
         with:
-          name: size-report
+          name: size-report-mask-${{ matrix.launcher_mask_lightdm }}
           path: dist/size-report.txt
           retention-days: 30
           if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-mask-${{ matrix.launcher_mask_lightdm }}
+          path: build.log
+          retention-days: 7
+          if-no-files-found: ignore

@@ -24,10 +24,13 @@ else
     echo "shellcheck: not installed, skipped" >&2
 fi
 
-for file in build.sh stages/*/run.sh tests/*.sh; do
+for file in build.sh stages/*/*.sh tests/*.sh; do
     [ -x "$file" ] || {
         echo "not executable: $file" >&2
         exit 1
     }
 done
 echo "exec bits: ok"
+
+echo "==> stage 27 fixture tests"
+./tests/fixtures.sh
