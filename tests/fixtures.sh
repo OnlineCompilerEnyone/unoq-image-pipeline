@@ -1254,10 +1254,14 @@ assert_present "LaunchWizard unit fixture exists" "$LW_UNIT_SRC"
 for needle in \
     "[Unit]" \
     "Description=LaunchWizard First Boot Setup" \
-    "After=local-fs.target systemd-user-sessions.service cpq-audio-gpio.service user@1000.service" \
-    "Wants=cpq-audio-gpio.service" \
+    "After=local-fs.target systemd-user-sessions.service cpq-audio-gpio.service user@1000.service cardputerq-console-gui.service" \
+    "Wants=cpq-audio-gpio.service cardputerq-console-gui.service" \
     "[Service]" \
     "Type=simple" \
+    "ExecStartPre=+/usr/bin/chvt 9" \
+    "ExecStartPre=+/usr/bin/python3 -c 'import fcntl,os; fcntl.ioctl(os.open(\"/dev/tty9\", os.O_RDWR), 0x4B3A, 1)'" \
+    "Environment=LV_LINUX_FBDEV_DEVICE=/dev/fb0" \
+    "Environment=LV_LINUX_KEYBOARD_DEVICE=/dev/input/by-path/platform-4a80000.spi-cs-0-platform-4a80000.spi:spidev@0:i2c-event" \
     "ExecStart=/usr/share/APPLaunch/bin/LaunchWizard" \
     "WorkingDirectory=/usr/share/APPLaunch" \
     "Restart=on-failure" \
@@ -1279,6 +1283,32 @@ if [ "$(stat -c '%a' "$LW_UNIT_SRC" 2>/dev/null || true)" = "644" ]; then
     pass "LaunchWizard unit fixture mode is 0644"
 else
     fail "LaunchWizard unit fixture mode is $(stat -c '%a' "$LW_UNIT_SRC" 2>/dev/null || echo unknown), expected 644"
+fi
+
+echo "== CardputerQ graphical console unit"
+CG_UNIT_SRC="$REPO_ROOT/stages/27-launcher/files/cardputerq-console-gui.service"
+assert_present "console-gui unit fixture exists" "$CG_UNIT_SRC"
+for needle in \
+    "[Unit]" \
+    "Description=CardputerQ graphical console setup (VT9 + KD_GRAPHICS)" \
+    "After=local-fs.target" \
+    "Before=user@1000.service LaunchWizard.service" \
+    "[Service]" \
+    "Type=oneshot" \
+    "RemainAfterExit=yes" \
+    "ExecStart=/usr/bin/chvt 9" \
+    "ExecStart=/usr/bin/python3 -c 'import fcntl,os; fcntl.ioctl(os.open(\"/dev/tty9\", os.O_RDWR), 0x4B3A, 1)'" \
+    "WantedBy=multi-user.target"; do
+    if grep -Fq -- "$needle" "$CG_UNIT_SRC"; then
+        pass "console-gui unit contains: $needle"
+    else
+        fail "console-gui unit missing: $needle"
+    fi
+done
+if [ "$(stat -c '%a' "$CG_UNIT_SRC" 2>/dev/null || true)" = "644" ]; then
+    pass "console-gui unit fixture mode is 0644"
+else
+    fail "console-gui unit fixture mode is $(stat -c '%a' "$CG_UNIT_SRC" 2>/dev/null || echo unknown), expected 644"
 fi
 
 echo "== LaunchWizard config invariants"

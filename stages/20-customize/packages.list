@@ -12,3 +12,10 @@
 # Required by the APPLaunch launcher package (stage 27-launcher; the unit's
 # ExecStartPre creates the standard XDG folders).
 xdg-user-dirs
+
+# CardputerQ graphical console startup (stage 27): the pre-OOBE CardputerQ
+# APPLaunch system unit switched to VT9 with `chvt` and set KD_GRAPHICS via
+# ioctl. The 20261109 upstream image no longer ships kbd/chvt; restore it so
+# cardputerq-console-gui.service and LaunchWizard.service can run `chvt 9`
+# before drawing /dev/fb0.
+kbd

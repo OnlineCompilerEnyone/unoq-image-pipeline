@@ -122,7 +122,8 @@ for helper in \
     "$STAGE_DIR/files/99-cardputerq-rfkill.rules" \
     "$STAGE_DIR/files/applaunch-power.conf" \
     "$STAGE_DIR/files/40-cpq-timeout.conf" \
-    "$STAGE_DIR/files/LaunchWizard.service"; do
+    "$STAGE_DIR/files/LaunchWizard.service" \
+    "$STAGE_DIR/files/cardputerq-console-gui.service"; do
     [ -f "$helper" ] || die "missing stage 27 input: $helper"
 done
 
@@ -443,7 +444,8 @@ for f in \
     99-cardputerq-rfkill.rules \
     applaunch-power.conf \
     40-cpq-timeout.conf \
-    LaunchWizard.service; do
+    LaunchWizard.service \
+    cardputerq-console-gui.service; do
     "${SUDO[@]}" install -m 0644 "$STAGE_DIR/files/$f" "$STAGE_TMP_HOST/files/$f"
 done
 
@@ -487,11 +489,21 @@ if [ "$LAUNCHER_KIOSK" = yes ]; then
     [ -L "$lw_link" ] &&
         [ "$(readlink "$lw_link")" = "/usr/lib/systemd/system/LaunchWizard.service" ] ||
         die "installer did not enable LaunchWizard.service in multi-user.target.wants"
-    [ -f "$MNT/var/lib/LaunchWizard/run-oobe" ] &&
-        [ -f "$MNT/var/lib/LaunchWizard/run-keyboard-guide" ] ||
+    # /var/lib/LaunchWizard is root:root 0700; the host stage may run as the
+    # non-root CI user with passwordless sudo, so probe the markers through
+    # SUDO instead of failing with EACCES.
+    "${SUDO[@]}" test -f "$MNT/var/lib/LaunchWizard/run-oobe" &&
+        "${SUDO[@]}" test -f "$MNT/var/lib/LaunchWizard/run-keyboard-guide" ||
         die "installer did not create the LaunchWizard first-boot markers"
     [ -x "$MNT/usr/share/APPLaunch/bin/M5CardputerZero-Keyboard-Guide" ] ||
         die "installer did not install the Keyboard-Guide binary"
+    [ -f "$MNT/usr/lib/systemd/system/cardputerq-console-gui.service" ] &&
+        [ ! -L "$MNT/usr/lib/systemd/system/cardputerq-console-gui.service" ] ||
+        die "installer did not install a regular cardputerq-console-gui.service"
+    cg_link="$MNT/etc/systemd/system/multi-user.target.wants/cardputerq-console-gui.service"
+    [ -L "$cg_link" ] &&
+        [ "$(readlink "$cg_link")" = "/usr/lib/systemd/system/cardputerq-console-gui.service" ] ||
+        die "installer did not enable cardputerq-console-gui.service"
 fi
 
 # --- Record provenance ------------------------------------------------------

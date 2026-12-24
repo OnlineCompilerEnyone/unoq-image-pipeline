@@ -184,6 +184,9 @@ report="$DIST_DIR/size-report.txt"
         usr/share/APPLaunch/bin/M5CardputerZero-APPLaunch \
         usr/share/APPLaunch/bin/LaunchWizard \
         usr/lib/systemd/user/APPLaunch.service \
+        usr/lib/systemd/user/APPLaunch.service.d/10-cardputerq-device.conf \
+        usr/lib/systemd/system/cardputerq-console-gui.service \
+        etc/systemd/system/multi-user.target.wants/cardputerq-console-gui.service \
         etc/systemd/system/user@1000.service.d/10-cardputerzeroq.conf \
         etc/systemd/system/cpq-audio-gpio.service.d/40-cpq-timeout.conf \
         etc/udev/rules.d/10-cardputerzeroq-backlight.rules \
@@ -279,7 +282,7 @@ report="$DIST_DIR/size-report.txt"
         printf 'LaunchWizard unit: usr/lib/systemd/system/LaunchWizard.service regular=yes owner=%s mode=%s\n' \
             "$(stat -c '%u:%g' "$LW_UNIT" 2>/dev/null || echo '?')" \
             "$(stat -c '%a' "$LW_UNIT" 2>/dev/null || echo '?')"
-        grep -E '^(After|Wants|ExecStart|WantedBy)=' "$LW_UNIT" 2>/dev/null |
+        grep -E '^(After|Wants|ExecStart|ExecStartPre|Environment|WantedBy)=' "$LW_UNIT" 2>/dev/null |
             sed 's/^/LaunchWizard unit line: /' || true
     else
         echo "LaunchWizard unit: usr/lib/systemd/system/LaunchWizard.service missing"
@@ -321,6 +324,37 @@ report="$DIST_DIR/size-report.txt"
                 "$(stat -c '%a' "$MNT/$rel" 2>/dev/null || echo '?')"
         else
             printf 'LaunchWizard marker: %s absent\n' "$rel"
+        fi
+    done
+    echo "-- Q graphical console / APPLaunch devices"
+    CG_UNIT="$MNT/usr/lib/systemd/system/cardputerq-console-gui.service"
+    if [ -f "$CG_UNIT" ] && [ ! -L "$CG_UNIT" ]; then
+        printf 'console-gui unit: usr/lib/systemd/system/cardputerq-console-gui.service regular=yes owner=%s mode=%s\n' \
+            "$(stat -c '%u:%g' "$CG_UNIT" 2>/dev/null || echo '?')" \
+            "$(stat -c '%a' "$CG_UNIT" 2>/dev/null || echo '?')"
+        grep -E '^(After|Before|Type|RemainAfterExit|ExecStart|WantedBy)=' "$CG_UNIT" 2>/dev/null |
+            sed 's/^/console-gui unit line: /' || true
+    else
+        echo "console-gui unit: usr/lib/systemd/system/cardputerq-console-gui.service missing"
+    fi
+    CG_LINK="$MNT/etc/systemd/system/multi-user.target.wants/cardputerq-console-gui.service"
+    if [ -L "$CG_LINK" ]; then
+        printf 'console-gui enable: etc/systemd/system/multi-user.target.wants/cardputerq-console-gui.service -> %s\n' \
+            "$(readlink "$CG_LINK" 2>/dev/null || echo '?')"
+    else
+        echo "console-gui enable: absent"
+    fi
+    for cfg in \
+        usr/lib/systemd/user/APPLaunch.service.d/10-cardputerq-device.conf \
+        etc/systemd/system/user@1000.service.d/10-cardputerzeroq.conf; do
+        if [ -f "$MNT/$cfg" ] && [ ! -L "$MNT/$cfg" ]; then
+            printf 'device config: %s owner=%s mode=%s\n' "$cfg" \
+                "$(stat -c '%u:%g' "$MNT/$cfg" 2>/dev/null || echo '?')" \
+                "$(stat -c '%a' "$MNT/$cfg" 2>/dev/null || echo '?')"
+            grep -E '^(After|Wants|Environment)=' "$MNT/$cfg" 2>/dev/null |
+                sed "s|^|device config line: $cfg: |" || true
+        else
+            printf 'device config: %s missing\n' "$cfg"
         fi
     done
     if [ -f "$MNT/etc/buildinfo" ]; then

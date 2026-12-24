@@ -656,6 +656,17 @@ and the launcher's settings (`~/.config/cardputerzero/config.json`) persist on
   the audio directory and desktop file exist, and `applaunch` remains
   installed and held; it then patches the desktop `Exec` with the Q keyboard
   node env so manual re-launch from APPLaunch reads the TCA8418 event node;
+- in kiosk mode installs `cardputerq-console-gui.service` (oneshot
+  `chvt 9` + `KDSETMODE(KD_GRAPHICS)` on `/dev/tty9`, enabled in
+  `multi-user.target.wants` and ordered before `user@1000`/LaunchWizard) and
+  the APPLaunch user-unit drop-in
+  `/usr/lib/systemd/user/APPLaunch.service.d/10-cardputerq-device.conf`
+  (`LV_LINUX_FBDEV_DEVICE=/dev/fb0`,
+  `LV_LINUX_KEYBOARD_DEVICE=<KEYBOARD_GUIDE_DEVICE>`). This restores the
+  pre-OOBE CardputerQ APPLaunch startup method: without the VT9 graphics
+  switch the kernel VT keyboard handler consumes keys and the fbcon
+  cursor/terminal paints over the GUI. Stage 20 installs the `kbd` package
+  (for `/usr/bin/chvt`), which the 20261109 upstream image no longer ships;
 - in kiosk mode configures the Q first-boot account: `arduino` (UID 1000) gets
   the factory password `arduino` through `chpasswd -c SHA512` and its aging is
   normalized with `chage -d 1 -M 99999 -I -1 -E -1 arduino`. Day 1
@@ -703,12 +714,17 @@ start from a clean baseline; the `no` switch is not a rollback mechanism.
 
 **Q first-boot flow.** With `LAUNCHER_KIOSK=yes` the device boots into
 `LaunchWizard.service` rather than directly into APPLaunch. The Q-specific flow
-is: the one-shot Keyboard-Guide runs first (consuming `run-keyboard-guide`),
+starts with the Q graphical console setup (`cardputerq-console-gui.service`
+runs `chvt 9` and sets `KD_GRAPHICS` on `/dev/tty9`, and LaunchWizard repeats
+the same `ExecStartPre` guard), so the kernel VT keyboard handler and fbcon
+cursor do not consume keys or show a terminal over the panel; the one-shot
+Keyboard-Guide runs first (consuming `run-keyboard-guide`),
 then LaunchWizard configures the `arduino` account (password; the account name
 stays `arduino`), then hands the display off to APPLaunch (starting/re-enabling
 the UID 1000 user service). LaunchWizard stops APPLaunch before drawing and
-runs after `user@1000.service`, so the user manager is ready for the
-user-scoped stop/start; `Restart=on-failure` with `StartLimitInterval=0`
+runs after `user@1000.service` and `cardputerq-console-gui.service`, so the
+user manager is ready for the user-scoped stop/start and the panel VT is
+already in graphics mode; `Restart=on-failure` with `StartLimitInterval=0`
 matches the handoff exit-code contract. It treats `arduino/arduino` as factory
 state, skips all Zero-only pieces (account migration, desktop/LightDM setup,
 `raspi-config`/rootfs expansion and `piwiz`), and disables its own unit after a
@@ -721,7 +737,8 @@ Raspberry Pi `userconfig` service, and no partition resizing. Run
 `tests/verify-launcher.sh` (root) after a build to check the package, platform
 marker, top-level ownership, groups/rules, LightDM state, user link,
 LaunchWizard unit/markers and Keyboard-Guide, the arduino factory account, ADB
-preservation, update lock and provenance.
+preservation, update lock and provenance. It also checks the console-gui
+unit/link and the fb0/TCA8418 environment on the LaunchWizard/APPLaunch units.
 
 When `LAUNCHER_ENABLE` / `CPQ_ENABLE` is not `yes`, `verify-launcher.sh`,
 `verify-driver.sh`, `verify-efi.sh` and `verify-devcfg.sh` fail by default

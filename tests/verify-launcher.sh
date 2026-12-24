@@ -45,8 +45,9 @@
 #     TimeoutStartSec=30s drop-in and its multi-user.target wants link
 #   - kiosk mode (LAUNCHER_KIOSK=yes): linger exists (root:root 0644),
 #     default.target is multi-user.target (absolute or equivalent relative
-#     target), user@1000 orders after local-fs and
-#     cpq-audio-gpio (After + Wants), and the LightDM state machine's final
+#     target), user@1000 orders after local-fs, cpq-audio-gpio and the
+#     CardputerQ graphical console (After + Wants), and the LightDM state
+#     machine's final
 #     state matches buildinfo/config: exact top-level
 #     /etc/systemd/system/lightdm.service -> /dev/null mask when masked,
 #     no other lightdm.service link, no display-manager alias, no runtime
@@ -56,10 +57,17 @@
 #     LAUNCHER_KIOSK=no requires LIGHTDM_STATE=unchanged
 #   - kiosk mode first boot: LaunchWizard.service is a regular root:root 0644
 #     unit under /usr/lib/systemd/system with the Q ordering (After local-fs,
-#     systemd-user-sessions, cpq-audio-gpio and user@1000; Wants cpq-audio-gpio;
+#     systemd-user-sessions, cpq-audio-gpio, user@1000 and
+#     cardputerq-console-gui; Wants both services; old-APPLaunch chvt 9 +
+#     KDSETMODE(KD_GRAPHICS) ExecStartPre; fb0/TCA8418 environment);
 #     ExecStart=/usr/share/APPLaunch/bin/LaunchWizard; WantedBy=multi-user.target;
 #     no Plymouth/LightDM references), is not masked/overridden, and is enabled
-#     in multi-user.target.wants; /var/lib/LaunchWizard is root:root 0700 with
+#     in multi-user.target.wants; cardputerq-console-gui.service is installed
+#     root:root 0644, enabled in multi-user.target.wants, ordered before
+#     user@1000/LaunchWizard and runs chvt 9 + KDSETMODE(KD_GRAPHICS) on tty9;
+#     the Q APPLaunch user unit carries the fb0/TCA8418 device environment via
+#     /usr/lib/systemd/user/APPLaunch.service.d/10-cardputerq-device.conf;
+#     /var/lib/LaunchWizard is root:root 0700 with
 #     root:root 0600 run-oobe and run-keyboard-guide markers and no stale
 #     rootfs-expansion-attempted/account-migration.state; Keyboard-Guide is
 #     installed at KEYBOARD_GUIDE_VERSION with an executable binary at
@@ -747,6 +755,10 @@ if [ "$LAUNCHER_KIOSK" = "yes" ]; then
         "After=cpq-audio-gpio.service"
     check_contains "etc/systemd/system/user@1000.service.d/10-cardputerzeroq.conf" \
         "Wants=cpq-audio-gpio.service"
+    check_contains "etc/systemd/system/user@1000.service.d/10-cardputerzeroq.conf" \
+        "After=cardputerq-console-gui.service"
+    check_contains "etc/systemd/system/user@1000.service.d/10-cardputerzeroq.conf" \
+        "Wants=cardputerq-console-gui.service"
 else
     note "LAUNCHER_KIOSK=$LAUNCHER_KIOSK; skipping kiosk startup checks"
 fi
@@ -771,10 +783,14 @@ if [ "$LAUNCHER_KIOSK" = yes ]; then
         for needle in \
             "[Unit]" \
             "Description=LaunchWizard First Boot Setup" \
-            "After=local-fs.target systemd-user-sessions.service cpq-audio-gpio.service user@1000.service" \
-            "Wants=cpq-audio-gpio.service" \
+            "After=local-fs.target systemd-user-sessions.service cpq-audio-gpio.service user@1000.service cardputerq-console-gui.service" \
+            "Wants=cpq-audio-gpio.service cardputerq-console-gui.service" \
             "[Service]" \
             "Type=simple" \
+            "ExecStartPre=+/usr/bin/chvt 9" \
+            "ExecStartPre=+/usr/bin/python3 -c 'import fcntl,os; fcntl.ioctl(os.open(\"/dev/tty9\", os.O_RDWR), 0x4B3A, 1)'" \
+            "Environment=LV_LINUX_FBDEV_DEVICE=/dev/fb0" \
+            "Environment=LV_LINUX_KEYBOARD_DEVICE=$KEYBOARD_GUIDE_DEVICE" \
             "ExecStart=/usr/share/APPLaunch/bin/LaunchWizard" \
             "WorkingDirectory=/usr/share/APPLaunch" \
             "Restart=on-failure" \
@@ -783,6 +799,9 @@ if [ "$LAUNCHER_KIOSK" = yes ]; then
             "WantedBy=multi-user.target"; do
             check_contains "$LW_UNIT_REL" "$needle"
         done
+        if grep -Eq 'chvt [0-9]+|0x4B3A|LV_LINUX_FBDEV_DEVICE|LV_LINUX_KEYBOARD_DEVICE' "$MNT/$LW_UNIT_REL"; then
+            ok "LaunchWizard.service carries the old-Q chvt/KDSETMODE startup and device environment"
+        fi
         if grep -Eiq 'plymouth|lightdm|display-manager' "$MNT/$LW_UNIT_REL"; then
             fail "LaunchWizard.service references Plymouth/LightDM (not present on UNO Q)"
         else
@@ -894,6 +913,43 @@ if [ "$LAUNCHER_KIOSK" = yes ]; then
     check_file "usr/share/APPLaunch/applications/keyboard-guide.desktop"
     check_contains "usr/share/APPLaunch/applications/keyboard-guide.desktop" \
         "Exec=/usr/bin/env KEYBOARD_GUIDE_KEYBOARD_DEVICE=$KEYBOARD_GUIDE_DEVICE /usr/share/APPLaunch/bin/M5CardputerZero-Keyboard-Guide"
+
+    echo "==> Q graphical console and APPLaunch devices"
+    CG_UNIT_REL="usr/lib/systemd/system/cardputerq-console-gui.service"
+    CG_LINK_REL="etc/systemd/system/multi-user.target.wants/cardputerq-console-gui.service"
+    check_managed_file "$CG_UNIT_REL" "644"
+    if [ -f "$MNT/$CG_UNIT_REL" ] && [ ! -L "$MNT/$CG_UNIT_REL" ]; then
+        for needle in \
+            "Description=CardputerQ graphical console setup (VT9 + KD_GRAPHICS)" \
+            "After=local-fs.target" \
+            "Before=user@1000.service LaunchWizard.service" \
+            "Type=oneshot" \
+            "RemainAfterExit=yes" \
+            "ExecStart=/usr/bin/chvt 9" \
+            "ExecStart=/usr/bin/python3 -c 'import fcntl,os; fcntl.ioctl(os.open(\"/dev/tty9\", os.O_RDWR), 0x4B3A, 1)'" \
+            "WantedBy=multi-user.target"; do
+            check_contains "$CG_UNIT_REL" "$needle"
+        done
+    fi
+    if [ -L "$MNT/$CG_LINK_REL" ] &&
+        [ "$(readlink "$MNT/$CG_LINK_REL")" = "/usr/lib/systemd/system/cardputerq-console-gui.service" ]; then
+        ok "/$CG_LINK_REL -> /usr/lib/systemd/system/cardputerq-console-gui.service"
+    else
+        fail "missing or wrong cardputerq-console-gui.service enable link"
+    fi
+    if [ -e "$MNT/etc/systemd/system/cardputerq-console-gui.service" ] ||
+        [ -L "$MNT/etc/systemd/system/cardputerq-console-gui.service" ]; then
+        fail "cardputerq-console-gui.service is masked or overridden in /etc/systemd/system"
+    else
+        ok "cardputerq-console-gui.service is not masked or overridden"
+    fi
+    check_exec "usr/bin/chvt"
+    check_exec "usr/bin/python3"
+
+    APP_DEV_DROPIN_REL="usr/lib/systemd/user/APPLaunch.service.d/10-cardputerq-device.conf"
+    check_managed_file "$APP_DEV_DROPIN_REL" "644"
+    check_contains "$APP_DEV_DROPIN_REL" "Environment=LV_LINUX_FBDEV_DEVICE=/dev/fb0"
+    check_contains "$APP_DEV_DROPIN_REL" "Environment=LV_LINUX_KEYBOARD_DEVICE=$KEYBOARD_GUIDE_DEVICE"
 else
     note "LAUNCHER_KIOSK=no: skipping LaunchWizard first-boot flow and Keyboard-Guide checks"
     check_absent_rel "$LW_WANTS_REL" "kiosk=no does not enable LaunchWizard.service"

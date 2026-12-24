@@ -1,0 +1,17 @@
+[Unit]
+Description=CardputerQ graphical console setup (VT9 + KD_GRAPHICS)
+After=local-fs.target
+Before=user@1000.service LaunchWizard.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Keep the kernel VT keyboard handler and fbcon away from the panel: the old
+# CardputerQ APPLaunch system unit ran the same chvt 9 + KDSETMODE(KD_GRAPHICS)
+# pair before starting. APPLaunch/LaunchWizard draw /dev/fb0 and read evdev
+# directly.
+ExecStart=/usr/bin/chvt 9
+ExecStart=/usr/bin/python3 -c 'import fcntl,os; fcntl.ioctl(os.open("/dev/tty9", os.O_RDWR), 0x4B3A, 1)'
+
+[Install]
+WantedBy=multi-user.target

@@ -1,10 +1,17 @@
 [Unit]
 Description=LaunchWizard First Boot Setup
-After=local-fs.target systemd-user-sessions.service cpq-audio-gpio.service user@1000.service
-Wants=cpq-audio-gpio.service
+After=local-fs.target systemd-user-sessions.service cpq-audio-gpio.service user@1000.service cardputerq-console-gui.service
+Wants=cpq-audio-gpio.service cardputerq-console-gui.service
 
 [Service]
 Type=simple
+# Old CardputerQ APPLaunch startup method: switch to VT9 and set KD_GRAPHICS,
+# otherwise the kernel VT keyboard handler consumes keys and the fbcon
+# cursor/terminal shows through the GUI. Run as root via the leading '+'.
+ExecStartPre=+/usr/bin/chvt 9
+ExecStartPre=+/usr/bin/python3 -c 'import fcntl,os; fcntl.ioctl(os.open("/dev/tty9", os.O_RDWR), 0x4B3A, 1)'
+Environment=LV_LINUX_FBDEV_DEVICE=/dev/fb0
+Environment=LV_LINUX_KEYBOARD_DEVICE=/dev/input/by-path/platform-4a80000.spi-cs-0-platform-4a80000.spi:spidev@0:i2c-event
 ExecStart=/usr/share/APPLaunch/bin/LaunchWizard
 WorkingDirectory=/usr/share/APPLaunch
 Restart=on-failure

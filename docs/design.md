@@ -815,6 +815,15 @@ kiosk mode (`LAUNCHER_KIOSK=yes`, default) the stage:
 
 - creates `/var/lib/systemd/linger/arduino` (root:root 0644) so the UID 1000
   user manager starts at boot without a login;
+- installs and enables `cardputerq-console-gui.service` (root:root 0644): a
+  oneshot `chvt 9` + `KDSETMODE(KD_GRAPHICS)` on `/dev/tty9`, ordered before
+  `user@1000` and LaunchWizard, reproducing the old CardputerQ APPLaunch system
+  unit's display/VT handoff; the user APPLaunch unit gets
+  `LV_LINUX_FBDEV_DEVICE=/dev/fb0` and `LV_LINUX_KEYBOARD_DEVICE` through
+  `/usr/lib/systemd/user/APPLaunch.service.d/10-cardputerq-device.conf`, and
+  LaunchWizard repeats the chvt/KDSETMODE pair in `ExecStartPre` plus the same
+  environment; `/usr/bin/chvt` comes from the `kbd` package restored in
+  stage 20 (the 20261109 upstream image no longer ships it);
 - removes any global `/etc/systemd/user` or stale system-level
   `/etc/systemd/system` APPLaunch enable link (only UID 1000 should run it),
   then repairs the managed home-partition link;
@@ -899,9 +908,14 @@ between kiosk and non-kiosk modes should start from a clean baseline; the
 non-kiosk switch is not a rollback mechanism.
 
 **Q first-boot sequence and handoff.** With kiosk=yes, `multi-user.target`
-starts `cpq-audio-gpio.service`, `user@1000.service` (linger; its drop-in
-waits for local filesystems and the GPIO service) and `LaunchWizard.service`
-(`After` all three; `Wants` the GPIO service). LaunchWizard's Q branch runs
+starts `cardputerq-console-gui.service` (VT9 + KD_GRAPHICS; before
+`user@1000`/LaunchWizard), `cpq-audio-gpio.service`, `user@1000.service`
+(linger; its drop-in waits for local filesystems, the GPIO service and the
+graphical console) and `LaunchWizard.service` (`After` all of them; `Wants`
+the GPIO and console services; its own `ExecStartPre` repeats `chvt 9` +
+`KDSETMODE` and sets the fb0/TCA8418 env). Without the graphics VT switch the
+kernel VT keyboard handler consumes keys and fbcon cursor/terminal shows over
+the GUI. LaunchWizard's Q branch runs
 the one-shot Keyboard-Guide (consuming `run-keyboard-guide` on success) and
 then draws the account/password setup; it best-effort stops the UID 1000
 `APPLaunch.service` before drawing and, after the factory `arduino/arduino`

@@ -105,7 +105,8 @@ for rel in \
     files/99-cardputerq-rfkill.rules \
     files/applaunch-power.conf \
     files/40-cpq-timeout.conf \
-    files/LaunchWizard.service; do
+    files/LaunchWizard.service \
+    files/cardputerq-console-gui.service; do
     [ -f "$HELPERS/$rel" ] || fail "missing staged helper/file: $HELPERS/$rel"
 done
 
@@ -116,7 +117,7 @@ source "$HELPERS/rootpath.sh"
 
 for cmd in getent groupadd usermod id install dpkg dpkg-deb dpkg-query apt-mark \
     systemctl sha256sum stat readlink find awk sed grep tr cut cp rm mv mktemp \
-    chown chmod chpasswd chage passwd; do
+    chown chmod chpasswd chage passwd chvt python3; do
     command -v "$cmd" >/dev/null 2>&1 || fail "required command not found: $cmd"
 done
 
@@ -760,7 +761,9 @@ if [ "$LAUNCHER_KIOSK" = yes ]; then
         printf '[Unit]\n'
         printf 'After=local-fs.target\n'
         printf 'After=cpq-audio-gpio.service\n'
+        printf 'After=cardputerq-console-gui.service\n'
         printf 'Wants=cpq-audio-gpio.service\n'
+        printf 'Wants=cardputerq-console-gui.service\n'
     } >"$WORK_DIR/10-cardputerzeroq.conf"
     install_managed_file "$WORK_DIR/10-cardputerzeroq.conf" \
         /etc/systemd/system/user@1000.service.d/10-cardputerzeroq.conf 0644
@@ -781,6 +784,7 @@ setup_launchwizard_firstboot() {
     local s_name="" s_hash="" s_last="" s_min="" s_max="" s_warn=""
     local s_inact="" s_expire="" owner="" mode="" extra_lw="" p=""
     local marker="" stale="" pi_artifact=""
+    local cg_unit="" cg_link="" cg_extra="" app_user_unit="" app_dev_dropin=""
 
     [ "$LAUNCHER_USER" = "arduino" ] ||
         fail "CardputerQ LaunchWizard first-boot flow requires LAUNCHER_USER=arduino, got: $LAUNCHER_USER"
@@ -856,6 +860,80 @@ setup_launchwizard_firstboot() {
         *) fail "shadow expire field for $LAUNCHER_USER is '$s_expire'; expected empty or -1" ;;
     esac
     say "LaunchWizard first-boot flow: ${LAUNCHER_USER} factory credentials installed (${LAUNCHER_USER}/${LAUNCHER_DEFAULT_PASSWORD})"
+
+    # Restore the pre-OOBE CardputerQ console startup method: switch to VT9 and
+    # set KD_GRAPHICS before the user manager / LaunchWizard / APPLaunch draw.
+    # This is the same chvt 9 + KDSETMODE(0x4B3A, KD_GRAPHICS) pair the old Q
+    # APPLaunch system unit ran, and it keeps the kernel VT keyboard handler and
+    # fbcon cursor/terminal away from the panel while evdev still receives keys.
+    say "Installing CardputerQ graphical console setup (VT9 + KD_GRAPHICS)"
+    [ -x /usr/bin/chvt ] || fail "missing executable: /usr/bin/chvt"
+    [ -x /usr/bin/python3 ] || fail "missing executable: /usr/bin/python3"
+    cg_unit=/usr/lib/systemd/system/cardputerq-console-gui.service
+    cg_link=/etc/systemd/system/multi-user.target.wants/cardputerq-console-gui.service
+    [ -f "$HELPERS/files/cardputerq-console-gui.service" ] ||
+        fail "missing staged unit: $HELPERS/files/cardputerq-console-gui.service"
+    if [ -e /etc/systemd/system/cardputerq-console-gui.service ] ||
+        [ -L /etc/systemd/system/cardputerq-console-gui.service ]; then
+        fail "unexpected /etc/systemd/system/cardputerq-console-gui.service override or mask"
+    fi
+    cg_extra="$(find /etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system \
+        -mindepth 1 -maxdepth 2 -name 'cardputerq-console-gui.service' -print 2>/dev/null |
+        while IFS= read -r p; do
+            [ "$p" = "$cg_link" ] || printf '%s\n' "$p"
+        done || true)"
+    [ -z "$cg_extra" ] ||
+        fail "unexpected cardputerq-console-gui.service override/link: $cg_extra"
+    if [ ! -L /lib ] &&
+        { [ -e /lib/systemd/system/cardputerq-console-gui.service ] ||
+            [ -L /lib/systemd/system/cardputerq-console-gui.service ]; }; then
+        fail "unexpected duplicate cardputerq-console-gui.service under /lib/systemd/system"
+    fi
+    ensure_dir /usr/lib/systemd/system 0755
+    install_managed_file "$HELPERS/files/cardputerq-console-gui.service" "$cg_unit" 0644
+    [ "$(stat -c '%u:%g' "$cg_unit" 2>/dev/null || true)" = "0:0" ] &&
+        [ "$(stat -c '%a' "$cg_unit" 2>/dev/null || true)" = "644" ] ||
+        fail "unexpected cardputerq-console-gui.service owner/mode after install"
+    ensure_dir /etc/systemd/system 0755
+    ensure_dir /etc/systemd/system/multi-user.target.wants 0755
+    if [ -L "$cg_link" ]; then
+        [ "$(readlink "$cg_link")" = "$cg_unit" ] ||
+            fail "$cg_link points to $(readlink "$cg_link"), expected $cg_unit"
+    elif [ -e "$cg_link" ]; then
+        fail "$cg_link exists but is not a symlink"
+    else
+        ln -s -- "$cg_unit" "$cg_link" ||
+            fail "failed to enable cardputerq-console-gui.service"
+    fi
+    [ -L "$cg_link" ] && [ "$(readlink "$cg_link")" = "$cg_unit" ] ||
+        fail "cardputerq-console-gui.service enable link is missing or wrong"
+    [ "$(readlink -f "$cg_link" 2>/dev/null || true)" = "$cg_unit" ] ||
+        fail "cardputerq-console-gui.service enable link does not resolve to $cg_unit"
+    [ ! -e /etc/systemd/system/cardputerq-console-gui.service ] &&
+        [ ! -L /etc/systemd/system/cardputerq-console-gui.service ] ||
+        fail "cardputerq-console-gui.service must not be masked or overridden"
+
+    # Old Q APPLaunch startup exported the panel and keyboard nodes. Keep the
+    # same environment on the Q user APPLaunch service (the launcher otherwise
+    # auto-detects, but the old proven unit set both explicitly).
+    app_user_unit=/usr/lib/systemd/user/APPLaunch.service
+    [ -f "$app_user_unit" ] && [ ! -L "$app_user_unit" ] ||
+        fail "missing regular APPLaunch user unit before device drop-in: $app_user_unit"
+    ensure_dir /usr/lib/systemd/user/APPLaunch.service.d 0755
+    app_dev_dropin=/usr/lib/systemd/user/APPLaunch.service.d/10-cardputerq-device.conf
+    [ ! -L "$app_dev_dropin" ] ||
+        fail "refusing symlinked APPLaunch device drop-in: $app_dev_dropin"
+    {
+        printf '[Service]\n'
+        printf 'Environment=LV_LINUX_FBDEV_DEVICE=/dev/fb0\n'
+        printf 'Environment=LV_LINUX_KEYBOARD_DEVICE=%s\n' "$KEYBOARD_GUIDE_DEVICE"
+    } >"$WORK_DIR/10-cardputerq-device.conf"
+    install_managed_file "$WORK_DIR/10-cardputerq-device.conf" "$app_dev_dropin" 0644
+    grep -Fq "Environment=LV_LINUX_FBDEV_DEVICE=/dev/fb0" "$app_dev_dropin" ||
+        fail "APPLaunch device drop-in missing fbdev environment"
+    grep -Fq "Environment=LV_LINUX_KEYBOARD_DEVICE=$KEYBOARD_GUIDE_DEVICE" "$app_dev_dropin" ||
+        fail "APPLaunch device drop-in missing keyboard environment"
+    say "Graphical console setup installed (VT9 + KD_GRAPHICS; APPLaunch fb0/TCA8418 env)"
 
     # Q-specific unit: no Plymouth/LightDM on UNO Q. It runs after user@1000 so
     # LaunchWizard can stop the user APPLaunch before drawing and hand the

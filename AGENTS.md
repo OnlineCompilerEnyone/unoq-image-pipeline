@@ -124,11 +124,20 @@ modified.
   custom SysV conflicts/absent handled), and installs the Q first-boot flow:
   `arduino/arduino` factory password + `chage -d 1 -M 99999 -I -1 -E -1`,
   `/usr/lib/systemd/system/LaunchWizard.service` (After local-fs,
-  systemd-user-sessions, cpq-audio-gpio, `user@1000`; Wants cpq-audio-gpio;
-  `WantedBy=multi-user.target`; no Plymouth/LightDM), its
+  systemd-user-sessions, cpq-audio-gpio, `user@1000`,
+  `cardputerq-console-gui`; Wants both services; old-Q `chvt 9` +
+  `KDSETMODE(KD_GRAPHICS)` ExecStartPre; `LV_LINUX_FBDEV_DEVICE=/dev/fb0` and
+  `LV_LINUX_KEYBOARD_DEVICE`; `WantedBy=multi-user.target`; no
+  Plymouth/LightDM), its
   `multi-user.target.wants` link, and `/var/lib/LaunchWizard` (0700) with
   root-only `run-oobe`/`run-keyboard-guide` markers (no stale
-  expansion/migration journals, no Pi OOBE markers). `lightdm-state.sh`,
+  expansion/migration journals, no Pi OOBE markers). It also installs
+  `cardputerq-console-gui.service` (oneshot `chvt 9` + `KDSETMODE` on
+  `/dev/tty9`, enabled and ordered before `user@1000`/LaunchWizard) and the
+  Q APPLaunch device drop-in with the fb0/TCA8418 environment, matching the
+  pre-OOBE APPLaunch startup so the kernel VT keyboard/fbcon stay off the
+  panel. Stage 20 restores the `kbd` package for `/usr/bin/chvt`.
+  `lightdm-state.sh`,
   `user-service-link.sh`, `platform-marker.sh`, `staging.sh` and
   `files/LaunchWizard.service` are injectable/static inputs exercised by
   `tests/fixtures.sh`.
@@ -138,7 +147,8 @@ modified.
   `verify-driver.sh` (rootfs driver/EFI-bootinfo checks, needs root),
   `verify-launcher.sh` (applaunch package/update lock, platform marker,
   top-level root ownership, groups/rules, LightDM state, kiosk startup,
-  LaunchWizard first-boot unit/markers, Keyboard-Guide (incl. Q desktop Exec
+  LaunchWizard first-boot unit/markers, console-gui unit/link, Q
+  LaunchWizard/APPLaunch device env, Keyboard-Guide (incl. Q desktop Exec
   env), arduino factory
   account, home-partition user link, ADB preservation, LAUNCHER_* buildinfo,
   `/tmp`; needs root),

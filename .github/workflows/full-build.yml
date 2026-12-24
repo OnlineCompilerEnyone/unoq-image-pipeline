@@ -189,8 +189,12 @@ jobs:
           grep -Fq 'Keyboard-Guide file: usr/share/APPLaunch/applications/keyboard-guide.desktop present' dist/size-report.txt
           grep -Fq 'Keyboard-Guide file: usr/share/Keyboard-Guide/audio present' dist/size-report.txt
           grep -Fq "Keyboard-Guide desktop Exec: Exec=/usr/bin/env KEYBOARD_GUIDE_KEYBOARD_DEVICE=$KEYBOARD_GUIDE_DEVICE /usr/share/APPLaunch/bin/M5CardputerZero-Keyboard-Guide" dist/size-report.txt
-          grep -Fq 'LaunchWizard unit line: After=local-fs.target systemd-user-sessions.service cpq-audio-gpio.service user@1000.service' dist/size-report.txt
-          grep -Fq 'LaunchWizard unit line: Wants=cpq-audio-gpio.service' dist/size-report.txt
+          grep -Fq 'LaunchWizard unit line: After=local-fs.target systemd-user-sessions.service cpq-audio-gpio.service user@1000.service cardputerq-console-gui.service' dist/size-report.txt
+          grep -Fq 'LaunchWizard unit line: Wants=cpq-audio-gpio.service cardputerq-console-gui.service' dist/size-report.txt
+          grep -Fq 'LaunchWizard unit line: ExecStartPre=+/usr/bin/chvt 9' dist/size-report.txt
+          grep -Fq 'LaunchWizard unit line: ExecStartPre=+/usr/bin/python3 -c '\''import fcntl,os; fcntl.ioctl(os.open("/dev/tty9", os.O_RDWR), 0x4B3A, 1)'\''' dist/size-report.txt
+          grep -Fq 'LaunchWizard unit line: Environment=LV_LINUX_FBDEV_DEVICE=/dev/fb0' dist/size-report.txt
+          grep -Fq "LaunchWizard unit line: Environment=LV_LINUX_KEYBOARD_DEVICE=$KEYBOARD_GUIDE_DEVICE" dist/size-report.txt
           grep -Fq 'LaunchWizard unit line: ExecStart=/usr/share/APPLaunch/bin/LaunchWizard' dist/size-report.txt
           grep -Fq 'LaunchWizard enable: etc/systemd/system/multi-user.target.wants/LaunchWizard.service -> /usr/lib/systemd/system/LaunchWizard.service' dist/size-report.txt
           grep -Fq 'LaunchWizard mask: absent' dist/size-report.txt
@@ -198,6 +202,17 @@ jobs:
           grep -Fq 'LaunchWizard marker: var/lib/LaunchWizard/run-keyboard-guide present owner=0:0 mode=600' dist/size-report.txt
           grep -Fq 'LaunchWizard marker: var/lib/LaunchWizard/rootfs-expansion-attempted absent' dist/size-report.txt
           grep -Fq 'LaunchWizard marker: var/lib/LaunchWizard/account-migration.state absent' dist/size-report.txt
+          grep -Fq 'console-gui unit line: After=local-fs.target' dist/size-report.txt
+          grep -Fq 'console-gui unit line: Before=user@1000.service LaunchWizard.service' dist/size-report.txt
+          grep -Fq 'console-gui unit line: Type=oneshot' dist/size-report.txt
+          grep -Fq 'console-gui unit line: RemainAfterExit=yes' dist/size-report.txt
+          grep -Fq 'console-gui unit line: ExecStart=/usr/bin/chvt 9' dist/size-report.txt
+          grep -Fq 'console-gui unit line: ExecStart=/usr/bin/python3 -c '\''import fcntl,os; fcntl.ioctl(os.open("/dev/tty9", os.O_RDWR), 0x4B3A, 1)'\''' dist/size-report.txt
+          grep -Fq 'console-gui enable: etc/systemd/system/multi-user.target.wants/cardputerq-console-gui.service -> /usr/lib/systemd/system/cardputerq-console-gui.service' dist/size-report.txt
+          grep -Fq 'device config: usr/lib/systemd/user/APPLaunch.service.d/10-cardputerq-device.conf owner=0:0 mode=644' dist/size-report.txt
+          grep -Fq "device config line: usr/lib/systemd/user/APPLaunch.service.d/10-cardputerq-device.conf: Environment=LV_LINUX_KEYBOARD_DEVICE=$KEYBOARD_GUIDE_DEVICE" dist/size-report.txt
+          grep -Fq 'device config line: etc/systemd/system/user@1000.service.d/10-cardputerzeroq.conf: After=cardputerq-console-gui.service' dist/size-report.txt
+          grep -Fq 'device config line: etc/systemd/system/user@1000.service.d/10-cardputerzeroq.conf: Wants=cardputerq-console-gui.service' dist/size-report.txt
           grep -Fq 'arduino shadow: hash=yes last_change=1' dist/size-report.txt
           grep -Eq '^passwd -S arduino: arduino P ' dist/size-report.txt
           ! grep -q 'must be changed' dist/size-report.txt
