@@ -8,8 +8,9 @@ name: Full build (hosted runner)
 # Stage 27-launcher cross-builds and installs APPLaunch and applies the
 # Q boot/permission/update policy, including the LaunchWizard first-boot flow
 # (keyboard guide -> account/password setup -> APPLaunch handoff) and the
-# pinned Keyboard-Guide deb plus the pinned CardputerZero application release
-# debs; stage 28-devcfg installs the SE0-SPI devcfg payload and maps
+# pinned Keyboard-Guide deb plus the CardputerZero application releases
+# resolved from GitHub latest on each build; stage 28-devcfg installs the
+# SE0-SPI devcfg payload and maps
 # devcfg_a/devcfg_b in the flash rawprogram XML. The matrix
 # runs the whole build once with
 # LAUNCHER_MASK_LIGHTDM=yes (disable + persistent mask) and once with no
@@ -40,6 +41,9 @@ jobs:
       # config/build.conf defaults this to yes and allows an environment
       # override; the matrix covers both LightDM end states.
       LAUNCHER_MASK_LIGHTDM: ${{ matrix.launcher_mask_lightdm }}
+      # Authenticates the GitHub release API calls that resolve the latest
+      # CardputerZero app debs (raises the 60/hour anonymous rate limit).
+      GH_TOKEN: ${{ github.token }}
 
     steps:
       - uses: actions/checkout@v4
@@ -90,11 +94,11 @@ jobs:
         with:
           path: cache
           # config/build.conf pins the upstream version/sha256 and the launcher
-          # ref; stages/27-launcher/apps.tsv pins the application release debs.
-          # Changing any of them produces a new cache key. cache/ also holds
+          # ref; changing either produces a new cache key. cache/ also holds
           # the launcher SDK/third-party source cache. Both matrix jobs share
-          # this read-only upstream/SDK cache.
-          key: unoq-upstream-${{ hashFiles('config/build.conf', 'stages/27-launcher/apps.tsv') }}
+          # this read-only upstream/SDK cache. The app debs are resolved from
+          # GitHub on every build and live under work/, not in this cache.
+          key: unoq-upstream-${{ hashFiles('config/build.conf') }}
 
       - name: Build image
         run: |
@@ -237,10 +241,10 @@ jobs:
           app_count="$(grep -Ev '^(#|$)' stages/27-launcher/apps.tsv | wc -l | tr -d ' ')"
           test "$(grep -c '^app: ' dist/size-report.txt)" -eq "$app_count"
           grep -Fq 'LAUNCHER_APPS_COMPAT=cardputerq-raspi-utils-compat=0~unoq1' dist/size-report.txt
-          grep -Fq 'app: camera version=1.0.4-m5stack1 status=install ok installed binary=present desktop=present' dist/size-report.txt
-          grep -Fq 'app: factorytest version=1.0.3-m5stack1 status=install ok installed binary=present desktop=present' dist/size-report.txt
-          grep -Fq 'app: m5cardputerzero-cap-cc1101-nfc version=1.0.1 status=install ok installed binary=present desktop=present' dist/size-report.txt
-          grep -Fq 'app: m5cardputerzero-cap-lora-1262 version=1.0.5-m5stack1 status=install ok installed binary=present desktop=present' dist/size-report.txt
+          grep -Eq '^app: camera version=[^ ]+ status=install ok installed binary=present desktop=present$' dist/size-report.txt
+          grep -Eq '^app: factorytest version=[^ ]+ status=install ok installed binary=present desktop=present$' dist/size-report.txt
+          grep -Eq '^app: m5cardputerzero-cap-cc1101-nfc version=[^ ]+ status=install ok installed binary=present desktop=present$' dist/size-report.txt
+          grep -Eq '^app: m5cardputerzero-cap-lora-1262 version=[^ ]+ status=install ok installed binary=present desktop=present$' dist/size-report.txt
           grep -Fq 'app compat provider: cardputerq-raspi-utils-compat version=0~unoq1 status=install ok installed provides=raspi-utils-dt, raspi-utils-core' dist/size-report.txt
           echo "CardputerZero apps verified: $app_count packages"
 

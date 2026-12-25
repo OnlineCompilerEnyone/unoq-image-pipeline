@@ -27,8 +27,8 @@ mode it also installs the CardputerQ first-boot flow (pinned Keyboard-Guide
 release deb, `LaunchWizard.service` and first-boot markers, `arduino/arduino`
 factory credentials with normalized aging) so the device boots into
 LaunchWizard (keyboard guide → account/password setup → APPLaunch handoff).
-In both kiosk and desktop mode it also installs the 13 pinned CardputerZero
-application release debs from `stages/27-launcher/apps.tsv`, letting apt add
+In both kiosk and desktop mode it also installs the latest releases of the 13
+CardputerZero apps defined in `stages/27-launcher/apps.tsv`, letting apt add
 their missing runtime dependencies (including `libcamera0.8`/`libcamera-ipa`
 from `trixie-backports`), with a local `raspi-utils` compat provider and the
 app-required `gpio`/`factory-test` groups.
@@ -110,8 +110,10 @@ modified.
   `LAUNCHER_VERSION`; `LAUNCHER_DEB_FILE`/`LAUNCHER_DEB_URL` override) and, in
   kiosk mode, the pinned Keyboard-Guide release deb (`KEYBOARD_GUIDE_*`;
   downloaded/SHA256-verified or `KEYBOARD_GUIDE_DEB_FILE`). In both modes it
-  also downloads/verifies the pinned app debs from `LAUNCHER_APPS_MANIFEST`
-  (`apps.tsv`; `work/cardputerzero-apps` cache). It mounts the
+  also resolves each application's latest non-prerelease GitHub release from
+  `LAUNCHER_APPS_MANIFEST` (`apps.tsv`; repo/asset-prefix definitions),
+  downloads/verifies the matching deb into `work/cardputerzero-apps` and
+  records the resolved versions in `/etc/buildinfo`. It mounts the
   rootfs and the home partition (`HOME_PARTITION` = `disk-sdcard.img3`) at
   `/home/arduino`, stages the packages/helpers in a private root-only
   `/tmp/unoq-launcher.XXXXXXXX` directory (existing `/tmp` stays `1777`) and
@@ -125,7 +127,7 @@ modified.
   the Keyboard-Guide deb (kiosk; payload preflight, dpkg diagnostics, binary/
   audio/desktop checks, patches `keyboard-guide.desktop`'s `Exec` with the Q
   `KEYBOARD_GUIDE_KEYBOARD_DEVICE` env for manual re-launch, `applaunch`
-  unchanged), installs the pinned CardputerZero apps in both modes (empty
+  unchanged), installs the resolved latest CardputerZero apps in both modes (empty
   `cardputerq-raspi-utils-compat` provider; `apt-get update`; installs
   `libcamera-ipa/trixie-backports`; local app debs with apt; fails on any
   removed/changed preinstalled package, wrong app version, missing binary or
@@ -253,7 +255,9 @@ Stage 27 needs the build host to have the aarch64 cross toolchain,
 It also needs the home image (`HOME_PARTITION`) and network for the pinned
 launcher fetch/SDK download unless a prebuilt package is configured, plus the
 pinned Keyboard-Guide deb download in kiosk mode unless
-`KEYBOARD_GUIDE_DEB_FILE` is provided. The host running
+`KEYBOARD_GUIDE_DEB_FILE` is provided, and GitHub release API access to
+resolve the 13 app definitions (set `GH_TOKEN` or `GITHUB_TOKEN` to avoid the
+anonymous 60/hour API limit). The host running
 `verify-launcher.sh`/`size-report.sh` needs `passwd` and `chage` for their
 `-R "$MNT"` account checks (`openssl` or `perl` recomputes the SHA-512 crypt
 hash; if neither exists the verifier warns and keeps the shadow-state checks).
@@ -333,11 +337,16 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
     `KEYBOARD_GUIDE_URL`, `KEYBOARD_GUIDE_SHA256`) and uses the release deb,
     not a source build; `KEYBOARD_GUIDE_DEB_FILE` is a local override that
     must match the same SHA256. Bump all three together after verifying the
-    release asset. The 13 CardputerZero apps are pinned separately in
-    `stages/27-launcher/apps.tsv` (`package`, `version`, release URL, SHA256,
-    binary and desktop entry); their manifest SHA256 is recorded in
-    `/etc/buildinfo` as `LAUNCHER_APPS_MANIFEST_SHA256`, and stage 27 verifies
-    the SHA256/package metadata on the host and again in the chroot.
+    release asset. The 13 CardputerZero app definitions live in
+    `stages/27-launcher/apps.tsv` (`package`, GitHub repository, asset prefix,
+    binary and desktop entry). On every build stage 27 resolves each
+    repository's latest non-prerelease release, selects the single matching
+    `m5stack1_arm64.deb`, verifies GitHub's SHA256 digest when present and the
+    package metadata on the host and again in the chroot, and records the
+    resolved versions in `/etc/buildinfo` as `LAUNCHER_APPS`. The static
+    definitions manifest SHA256 is recorded as
+    `LAUNCHER_APPS_MANIFEST_SHA256`; app versions are intentionally not
+    pinned.
 13. Install APPLaunch for UID 1000 without changing Arduino's ADB path.
     Enable `APPLaunch.service` only for the launcher user on the persistent
     home partition (no global `/etc/systemd/user` link); repair only the
@@ -388,8 +397,9 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
     artifacts (`piwiz`, `99-cardputerzero-firstboot.conf`,
     `50-launchwizard-autologin.conf`, `userconfig`) or resize partitions on
     UNO Q; LaunchWizard's Q flow skips Zero's account migration, desktop/
-    LightDM setup and `raspi-config` expansion. In both modes install the 13
-    CardputerZero app release debs from the pinned manifest: build and install
+    LightDM setup and `raspi-config` expansion. In both modes resolve and
+    install the latest release of each of the 13 CardputerZero apps defined in
+    the manifest: build and install
     the empty `cardputerq-raspi-utils-compat` provider for the Cap-CC1101
     packages' Raspberry Pi-only `raspi-utils-*` dependencies, run
     `apt-get update`, install `libcamera-ipa/trixie-backports` (with
@@ -398,7 +408,7 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
     FactoryTest tools are resolved. The installer must fail if any
     preinstalled package is removed or changes version (app packages and the
     compat provider excluded), an app is not `install ok installed` at the
-    pinned version, its binary/desktop entry is missing or mismatched,
+    version recorded in `LAUNCHER_APPS`, its binary/desktop entry is missing or mismatched,
     `applaunch` loses `hold ok installed`, `dpkg --audit` is non-empty or
     `apt-get check` fails. Never run `apt-get upgrade`; `LAUNCHER_KIOSK=no`
     still installs the apps, update lock and groups.
@@ -471,7 +481,7 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
   the image's fixed
   `/etc/kernel/entry-token`, never from `/etc/machine-id`.
 - `27-launcher` builds/fetches the package (and, in kiosk mode, the pinned
-  Keyboard-Guide deb; and in both modes the pinned app debs) on the host
+  Keyboard-Guide deb; and in both modes resolves the latest app debs) on the host
   (never inside the chroot), then mounts the
   rootfs with `lib/chroot.sh`, mounts `HOME_PARTITION` at the launcher user's
   real home, prepares the private `/tmp` staging directory (`staging.sh`; an
@@ -523,8 +533,9 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
   (stage 27) and the SE0 SPI devcfg
   update (stage 28). It uses
   `ZSTD_LEVEL=12`, caches `cache/` keyed by
-  `hashFiles('config/build.conf', 'stages/27-launcher/apps.tsv')` (the cache
-  also holds `cache/launcher-github-source`), installs `device-tree-compiler`,
+  `hashFiles('config/build.conf')` (the cache also holds
+  `cache/launcher-github-source`; app debs are resolved per build under
+  `work/`, not cached), installs `device-tree-compiler`,
   `dosfstools`, the aarch64 cross toolchain, `libfreetype-dev`,
   `libpng-dev`, `unzip`, `pkg-config`, `curl` and `python3-venv` plus a `scons` venv
   (`LAUNCHER_SCONS`), runs `tests/verify-image.sh`,
@@ -646,9 +657,16 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
   together; enabling Q OTA later requires a separate review of the updater
   compatibility/rollback contract (the image does not implement
   `X-APPLaunch-CardputerQ`).
-- The 13 CardputerZero app debs are pinned to specific GitHub release assets
-  in `stages/27-launcher/apps.tsv`; the build does not query GitHub `latest`
-  for them and does not add an app updater. Missing runtime dependencies come
+- Each build resolves the latest non-prerelease GitHub release for each of
+  the 13 CardputerZero apps defined in `stages/27-launcher/apps.tsv` and
+  records the resolved versions in `/etc/buildinfo` (`LAUNCHER_APPS`); the
+  definitions manifest SHA256 is `LAUNCHER_APPS_MANIFEST_SHA256`. The
+  resolver selects the single asset matching the manifest's prefix and
+  `_m5stack1_arm64.deb`, verifies GitHub's SHA256 digest when the API provides
+  one (otherwise records the downloaded file's SHA256), and fails on missing
+  or ambiguous assets. API calls use `GH_TOKEN`/`GITHUB_TOKEN` when set (the
+  full-build workflow passes `github.token`); otherwise the anonymous rate
+  limit applies. There is no app updater on the device. Missing runtime dependencies come
   from the image's apt repositories (`apt-get update` inside the chroot):
   `libcamera-ipa`/`libcamera0.8` from `trixie-backports` (installed with
   `--no-upgrade`) plus `libfmt10`, `libcjson1`, `ffmpeg`, `pulseaudio-utils`
@@ -824,7 +842,7 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
 - Stage 27 modifies the home partition (`disk-sdcard.img3`) in place and, in
   kiosk mode, disables/masks LightDM and sets `default.target` in the rootfs;
   it also writes the platform marker, Q groups/rules, audio timeout drop-in
-  and the first-release update lock, installs the pinned CardputerZero apps
+  and the first-release update lock, installs the latest CardputerZero apps
   and their apt dependencies/compat provider, and keeps `/tmp` 1777. Never reformat or
   grow the home/rootfs partitions or change their UUIDs; never touch Arduino's
   `adbd.service` enablement or `/adb_keys` content/permissions (preserve them

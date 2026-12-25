@@ -1422,7 +1422,7 @@ run "$SB/tests/verify-launcher.sh" --allow-disabled --require-q-capabilities
 assert_rc "verify-launcher: --require-q-capabilities option parses" 0
 
 # ===========================================================================
-# CardputerZero app manifest (pinned release inputs)
+# CardputerZero app manifest (latest-release inputs)
 # ===========================================================================
 
 echo "== apps manifest"
@@ -1430,23 +1430,23 @@ APPS_MANIFEST="$REPO_ROOT/stages/27-launcher/apps.tsv"
 assert_present "apps manifest exists" "$APPS_MANIFEST"
 if [ -f "$APPS_MANIFEST" ]; then
     app_rows=0
-    while IFS=$'\t' read -r app_pkg app_ver app_url app_sha app_bin app_desktop app_extra ||
+    while IFS=$'\t' read -r app_pkg app_repo app_prefix app_bin app_desktop app_extra ||
         [ -n "${app_pkg:-}" ]; do
         case "$app_pkg" in
             '' | \#*) continue ;;
         esac
         app_rows=$((app_rows + 1))
-        assert_eq "apps manifest row $app_rows: six columns" "" "${app_extra:-}"
+        assert_eq "apps manifest row $app_rows: five columns" "" "${app_extra:-}"
         assert_ne "apps manifest row $app_rows: package set" "" "$app_pkg"
-        assert_ne "apps manifest row $app_rows: version set" "" "$app_ver"
-        case "$app_url" in
-            https://*.deb) pass "apps manifest row $app_rows: https deb URL" ;;
-            *) fail "apps manifest row $app_rows: bad URL: $app_url" ;;
-        esac
-        if [[ "$app_sha" =~ ^[0-9a-f]{64}$ ]]; then
-            pass "apps manifest row $app_rows: sha256"
+        if [[ "$app_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            pass "apps manifest row $app_rows: GitHub repository"
         else
-            fail "apps manifest row $app_rows: bad sha256: $app_sha"
+            fail "apps manifest row $app_rows: bad repository: $app_repo"
+        fi
+        if [[ "$app_prefix" =~ ^[A-Za-z0-9._+-]+_$ ]]; then
+            pass "apps manifest row $app_rows: asset prefix"
+        else
+            fail "apps manifest row $app_rows: bad asset prefix: $app_prefix"
         fi
         if [ -n "$app_bin" ] && [ "${app_bin#/}" = "$app_bin" ]; then
             pass "apps manifest row $app_rows: binary path"
@@ -1460,6 +1460,128 @@ if [ -f "$APPS_MANIFEST" ]; then
         fi
     done <"$APPS_MANIFEST"
     assert_eq "apps manifest row count" "13" "$app_rows"
+fi
+
+# --- latest release resolution ----------------------------------------------
+
+echo "== release resolver"
+RESOLVER="$REPO_ROOT/stages/27-launcher/resolve-release.py"
+assert_present "release resolver exists" "$RESOLVER"
+if [ -f "$RESOLVER" ]; then
+    cat >"$T/releases.json" <<'EOF'
+[
+  {
+    "tag_name": "v2.0.0",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-12-01T00:00:00Z",
+    "assets": [
+      {
+        "name": "Camera_2.0.0_m5stack1_arm64.deb",
+        "browser_download_url": "https://github.com/CardputerZero/Camera/releases/download/v2.0.0/Camera_2.0.0_m5stack1_arm64.deb",
+        "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ]
+  },
+  {
+    "tag_name": "v3.0.0-rc1",
+    "draft": false,
+    "prerelease": true,
+    "published_at": "2026-12-02T00:00:00Z",
+    "assets": [
+      {
+        "name": "Camera_3.0.0_m5stack1_arm64.deb",
+        "browser_download_url": "https://github.com/CardputerZero/Camera/releases/download/v3.0.0-rc1/Camera_3.0.0_m5stack1_arm64.deb",
+        "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    ]
+  },
+  {
+    "tag_name": "v1.0.4",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-11-01T00:00:00Z",
+    "assets": [
+      {
+        "name": "Camera_1.0.4_m5stack1_arm64.deb",
+        "browser_download_url": "https://github.com/CardputerZero/Camera/releases/download/v1.0.4/Camera_1.0.4_m5stack1_arm64.deb",
+        "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      }
+    ]
+  }
+]
+EOF
+    run_stdout python3 "$RESOLVER" "$T/releases.json" "Camera_"
+    assert_rc "release resolver: selects latest stable asset" 0
+    assert_eq "release resolver: output name, URL, digest and tag" \
+        "Camera_2.0.0_m5stack1_arm64.deb	https://github.com/CardputerZero/Camera/releases/download/v2.0.0/Camera_2.0.0_m5stack1_arm64.deb	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa	v2.0.0" \
+        "$LAST_OUT"
+
+    cat >"$T/releases-nodigest.json" <<'EOF'
+[
+  {
+    "tag_name": "v1.0.4",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-11-01T00:00:00Z",
+    "assets": [
+      {
+        "name": "Camera_1.0.4_m5stack1_arm64.deb",
+        "browser_download_url": "https://github.com/CardputerZero/Camera/releases/download/v1.0.4/Camera_1.0.4_m5stack1_arm64.deb"
+      }
+    ]
+  }
+]
+EOF
+    run_stdout python3 "$RESOLVER" "$T/releases-nodigest.json" "Camera_"
+    assert_rc "release resolver: accepts a release without a digest" 0
+    assert_eq "release resolver: placeholder for a missing digest" \
+        "Camera_1.0.4_m5stack1_arm64.deb	https://github.com/CardputerZero/Camera/releases/download/v1.0.4/Camera_1.0.4_m5stack1_arm64.deb	-	v1.0.4" \
+        "$LAST_OUT"
+
+    cat >"$T/releases-none.json" <<'EOF'
+[
+  {
+    "tag_name": "v1.0.0",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-11-01T00:00:00Z",
+    "assets": [
+      {
+        "name": "Other_1.0.0_m5stack1_arm64.deb",
+        "browser_download_url": "https://github.com/CardputerZero/Camera/releases/download/v1.0.0/Other_1.0.0_m5stack1_arm64.deb"
+      }
+    ]
+  }
+]
+EOF
+    run python3 "$RESOLVER" "$T/releases-none.json" "Camera_"
+    assert_rc "release resolver: rejects a release without a matching asset" 2
+    assert_contains "release resolver: names the unmatched prefix" "no non-prerelease release has an asset matching Camera_"
+
+    cat >"$T/releases-ambiguous.json" <<'EOF'
+[
+  {
+    "tag_name": "v1.0.0",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-11-01T00:00:00Z",
+    "assets": [
+      {
+        "name": "Camera_1.0.0_m5stack1_arm64.deb",
+        "browser_download_url": "https://github.com/CardputerZero/Camera/releases/download/v1.0.0/Camera_1.0.0_m5stack1_arm64.deb"
+      },
+      {
+        "name": "Camera_1.0.1_m5stack1_arm64.deb",
+        "browser_download_url": "https://github.com/CardputerZero/Camera/releases/download/v1.0.0/Camera_1.0.1_m5stack1_arm64.deb"
+      }
+    ]
+  }
+]
+EOF
+    run python3 "$RESOLVER" "$T/releases-ambiguous.json" "Camera_"
+    assert_rc "release resolver: rejects multiple matching assets" 2
+    assert_contains "release resolver: reports the ambiguous release" "multiple assets matching"
 fi
 
 # --- summary ----------------------------------------------------------------

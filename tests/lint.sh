@@ -14,7 +14,7 @@ for file in "${shell_files[@]}"; do
     bash -n "$file"
 done
 
-python3 -m py_compile lib/parse_release.py
+python3 -m py_compile lib/parse_release.py stages/27-launcher/resolve-release.py
 echo "python: ok"
 
 if command -v shellcheck >/dev/null 2>&1; then

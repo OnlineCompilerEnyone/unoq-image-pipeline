@@ -406,7 +406,7 @@ report="$DIST_DIR/size-report.txt"
     if [ -f "$APPS_MANIFEST" ]; then
         printf 'apps manifest: %s sha256=%s\n' "$LAUNCHER_APPS_MANIFEST" \
             "$(sha256sum "$APPS_MANIFEST" | awk '{print $1}')"
-        while IFS=$'\t' read -r app_pkg app_ver app_url app_sha app_bin app_desktop app_extra ||
+        while IFS=$'\t' read -r app_pkg app_repo app_prefix app_bin app_desktop app_extra ||
             [ -n "${app_pkg:-}" ]; do
             case "$app_pkg" in
                 '' | \#*) continue ;;

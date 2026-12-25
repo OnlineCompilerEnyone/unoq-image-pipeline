@@ -38,7 +38,7 @@
 #     0644 in a root:root 0755 directory containing exactly cardputerq or
 #     cardputerq\n (NUL/CRLF rejected)
 #   - CardputerZero apps from LAUNCHER_APPS_MANIFEST are installed at their
-#     pinned versions (arm64, install ok installed) with executable binaries,
+#     buildinfo-recorded resolved versions (arm64, install ok installed) with executable binaries,
 #     desktop entries whose Exec references the binary, matching
 #     LAUNCHER_APPS/MANIFEST_SHA256 buildinfo, the raspi-utils compat provider,
 #     and the packaged %gpio sudoers files
@@ -1120,7 +1120,6 @@ echo "==> CardputerZero applications"
 APPS_COMPAT_PACKAGE="cardputerq-raspi-utils-compat"
 APPS_COMPAT_VERSION="0~unoq1"
 APPS_COMPAT_EXPECTED="$APPS_COMPAT_PACKAGE=$APPS_COMPAT_VERSION"
-APPS_EXPECTED_SUMMARY=""
 APPS_COUNT=0
 APPS_MANIFEST_SHA256=""
 if [ -f "$APPS_MANIFEST" ]; then
@@ -1135,9 +1134,15 @@ if [ -n "$APPS_MANIFEST_SHA256" ] &&
 else
     fail "buildinfo LAUNCHER_APPS_MANIFEST_SHA256 does not match $APPS_MANIFEST"
 fi
+APPS_BUILDINFO="$(buildinfo_val LAUNCHER_APPS)"
+APP_SUMMARY_ENTRIES=()
+if [ -n "$APPS_BUILDINFO" ]; then
+    IFS=',' read -r -a APP_SUMMARY_ENTRIES <<<"$APPS_BUILDINFO"
+fi
+APPS_SUMMARY_COUNT=${#APP_SUMMARY_ENTRIES[@]}
 
 app_line_no=0
-while IFS=$'\t' read -r app_pkg app_ver app_url app_sha app_bin app_desktop app_extra ||
+while IFS=$'\t' read -r app_pkg app_repo app_prefix app_bin app_desktop app_extra ||
     [ -n "${app_pkg:-}" ]; do
     app_line_no=$((app_line_no + 1))
     case "$app_pkg" in
@@ -1145,10 +1150,10 @@ while IFS=$'\t' read -r app_pkg app_ver app_url app_sha app_bin app_desktop app_
     esac
     app_row_ok=1
     [ -z "${app_extra:-}" ] || {
-        fail "apps manifest:$app_line_no: expected 6 tab-separated columns"
+        fail "apps manifest:$app_line_no: expected 5 tab-separated columns"
         app_row_ok=0
     }
-    [ -n "$app_ver" ] && [ -n "$app_url" ] && [ -n "$app_sha" ] &&
+    [ -n "$app_repo" ] && [ -n "$app_prefix" ] &&
         [ -n "$app_bin" ] && [ -n "$app_desktop" ] || {
         fail "apps manifest:$app_line_no: incomplete manifest row"
         app_row_ok=0
@@ -1156,6 +1161,14 @@ while IFS=$'\t' read -r app_pkg app_ver app_url app_sha app_bin app_desktop app_
     if [ "$app_row_ok" -ne 1 ]; then
         continue
     fi
+    [[ "$app_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
+        fail "apps manifest:$app_line_no: invalid GitHub repository: $app_repo"
+        continue
+    }
+    [[ "$app_prefix" =~ ^[A-Za-z0-9._+-]+$ ]] && [[ "$app_prefix" == *_ ]] || {
+        fail "apps manifest:$app_line_no: invalid asset prefix: $app_prefix"
+        continue
+    }
     [[ "$app_bin" =~ ^[A-Za-z0-9._+@/-]+$ ]] && [ "${app_bin#/}" = "$app_bin" ] &&
         [[ "$app_bin" != *..* ]] || {
         fail "apps manifest:$app_line_no: invalid binary path: $app_bin"
@@ -1166,8 +1179,21 @@ while IFS=$'\t' read -r app_pkg app_ver app_url app_sha app_bin app_desktop app_
         fail "apps manifest:$app_line_no: invalid desktop path: $app_desktop"
         continue
     }
-    [ -z "$APPS_EXPECTED_SUMMARY" ] || APPS_EXPECTED_SUMMARY+=","
-    APPS_EXPECTED_SUMMARY+="$app_pkg=$app_ver"
+    app_summary_entry="${APP_SUMMARY_ENTRIES[$APPS_COUNT]:-}"
+    app_ver=""
+    if [ -n "$app_summary_entry" ]; then
+        entry_pkg="${app_summary_entry%%=*}"
+        entry_ver="${app_summary_entry#*=}"
+        if [ "$entry_pkg" = "$app_pkg" ] && [ "$entry_ver" != "$app_summary_entry" ] &&
+            [[ "$entry_ver" =~ ^[A-Za-z0-9.+:~_-]+$ ]]; then
+            app_ver="$entry_ver"
+            ok "buildinfo LAUNCHER_APPS resolves $app_pkg=$app_ver"
+        else
+            fail "buildinfo LAUNCHER_APPS entry $((APPS_COUNT + 1)) is '$app_summary_entry', expected '$app_pkg=<version>'"
+        fi
+    else
+        fail "buildinfo LAUNCHER_APPS has no entry at position $((APPS_COUNT + 1)) for $app_pkg"
+    fi
     APPS_COUNT=$((APPS_COUNT + 1))
 
     app_stanza=""
@@ -1186,9 +1212,9 @@ while IFS=$'\t' read -r app_pkg app_ver app_url app_sha app_bin app_desktop app_
     app_inst_arch="$(printf '%s\n' "$app_stanza" | awk '$1 == "Architecture:" { print $2; exit }')"
     app_inst_status="$(printf '%s\n' "$app_stanza" | awk '/^Status: / { sub(/^Status: /, ""); print; exit }')"
     if [ "$app_inst_ver" = "$app_ver" ]; then
-        ok "$app_pkg version matches manifest ($app_ver)"
+        ok "$app_pkg version matches buildinfo resolved version ($app_ver)"
     else
-        fail "$app_pkg version ${app_inst_ver:-missing} != manifest $app_ver"
+        fail "$app_pkg installed version ${app_inst_ver:-missing} != buildinfo LAUNCHER_APPS version ${app_ver:-missing}"
     fi
     if [ "$app_inst_arch" = "arm64" ]; then
         ok "$app_pkg architecture: arm64"
@@ -1212,10 +1238,10 @@ while IFS=$'\t' read -r app_pkg app_ver app_url app_sha app_bin app_desktop app_
 done <"$APPS_MANIFEST"
 
 if [ "$APPS_COUNT" -gt 0 ]; then
-    if [ "$(buildinfo_val LAUNCHER_APPS)" = "$APPS_EXPECTED_SUMMARY" ]; then
-        ok "buildinfo LAUNCHER_APPS matches manifest ($APPS_COUNT packages)"
+    if [ "$APPS_SUMMARY_COUNT" -eq "$APPS_COUNT" ]; then
+        ok "buildinfo LAUNCHER_APPS records $APPS_COUNT resolved packages"
     else
-        fail "buildinfo LAUNCHER_APPS is '$(buildinfo_val LAUNCHER_APPS)', expected '$APPS_EXPECTED_SUMMARY'"
+        fail "buildinfo LAUNCHER_APPS has $APPS_SUMMARY_COUNT entries, expected $APPS_COUNT (manifest order)"
     fi
 else
     fail "CardputerZero apps manifest is empty: $APPS_MANIFEST"

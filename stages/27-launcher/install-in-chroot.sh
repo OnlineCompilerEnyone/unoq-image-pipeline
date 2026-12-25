@@ -33,7 +33,7 @@
 #   KEYBOARD_GUIDE_SHA256  expected sha256 of the staged package
 #   KEYBOARD_GUIDE_DEVICE  Q TCA8418 by-path passed to Keyboard-Guide via
 #                          KEYBOARD_GUIDE_KEYBOARD_DEVICE (LaunchWizard + desktop)
-#   LAUNCHER_APPS_MANIFEST staged TSV of pinned CardputerZero app debs
+#   LAUNCHER_APPS_MANIFEST staged TSV of resolved CardputerZero app debs
 #                          (package/version/file/sha256/binary/desktop)
 #   LAUNCHER_APPS_DIR      directory containing the staged app .deb files
 #   LAUNCHER_APPS_COMPAT_PACKAGE / LAUNCHER_APPS_COMPAT_VERSION
@@ -600,7 +600,8 @@ fi
 # --- CardputerZero applications --------------------------------------------
 
 # The manifest is generated on the host from stages/27-launcher/apps.tsv after
-# verifying every pinned SHA256. Re-validate inside the chroot, preflight the
+# resolving each repository's latest release and verifying/downloading each
+# deb. Re-validate inside the chroot, preflight the
 # payload against applaunch/Keyboard-Guide files, then let apt resolve the
 # runtime dependencies (libcamera0.8 from trixie-backports, libfmt10,
 # libcjson1, ffmpeg, FactoryTest tools, ...) while installing the local debs.

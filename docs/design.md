@@ -30,7 +30,9 @@ flow: the pinned Keyboard-Guide release deb, `LaunchWizard.service` with
 `run-oobe`/`run-keyboard-guide` markers, and the `arduino/arduino` factory
 credentials with normalized aging, so first boot runs the keyboard guide, then
 LaunchWizard's account/password setup, then hands off to APPLaunch.
-Stage 27 also installs the 13 pinned CardputerZero application release debs
+Stage 27 also installs the 13 CardputerZero application release debs
+(resolved from each repository's latest non-prerelease GitHub release on
+every build and recorded in `/etc/buildinfo`)
 (Recorder, Compass, Camera, FactoryTest, Files, Music, IR-Chat, Piano,
 IR-Remote, Cap CC1101 SubG-Chat/NFC, Cap LoRa-1262/GPS) that pi-gen installs
 and the upstream image lacks, letting apt supply their missing runtime
@@ -133,11 +135,14 @@ the flasher programs the SPI devcfg required by the CardputerQ M5IO-HUB.
    (`KEYBOARD_GUIDE_VERSION`/`KEYBOARD_GUIDE_URL`/`KEYBOARD_GUIDE_SHA256`);
    every acquisition path (URL or `KEYBOARD_GUIDE_DEB_FILE`) verifies the
    SHA256 and the package name/`arm64`/version.
-   The CardputerZero apps are pinned in `stages/27-launcher/apps.tsv`
-   (`package`, `version`, release `url`, `sha256`, installed binary and desktop
-   entry per app); stage 27 verifies the SHA256 and package metadata on the
-   host and again inside the chroot, and the manifest SHA256 is recorded as
-   `LAUNCHER_APPS_MANIFEST_SHA256`.
+   The CardputerZero app definitions live in `stages/27-launcher/apps.tsv`
+   (`package`, GitHub repository, release asset prefix, installed binary and
+   desktop entry per app). On every build stage 27 resolves the latest
+   non-prerelease release with a single matching `m5stack1_arm64.deb` asset,
+   uses GitHub's SHA256 digest when provided, validates the package metadata
+   on the host and again inside the chroot, and records the resolved versions
+   as `LAUNCHER_APPS`. The static definitions manifest SHA256 is recorded as
+   `LAUNCHER_APPS_MANIFEST_SHA256`; app versions are intentionally not pinned.
 6. **Driver modules match the image kernel.** Stage 25 builds inside the
    arm64 chroot against `linux-headers-<kver>` from the image's apt repo,
    always includes the boot kernel from `info.json`, runs `depmod`, and fails
@@ -300,9 +305,11 @@ obtains the pinned Keyboard-Guide release deb in kiosk mode
 (`KEYBOARD_GUIDE_URL`+`KEYBOARD_GUIDE_SHA256` cached under
 `work/keyboard-guide-deb/`, or `KEYBOARD_GUIDE_DEB_FILE`, always SHA256- and
 metadata-validated). In both kiosk and desktop mode it also reads
-`LAUNCHER_APPS_MANIFEST`, downloads/validates the pinned app debs into
-`work/cardputerzero-apps` (or `LAUNCHER_APPS_CACHE_DIR`) and stages them with
-a generated manifest. It then
+`LAUNCHER_APPS_MANIFEST`, queries each repository's latest non-prerelease
+GitHub release (authenticated with `GH_TOKEN`/`GITHUB_TOKEN` when set),
+selects the single asset matching the manifest's prefix, downloads/validates
+that app deb into `work/cardputerzero-apps` (or `LAUNCHER_APPS_CACHE_DIR`) and
+stages the resolved versions with a generated manifest. It then
 mounts the rootfs with `lib/chroot.sh`, mounts `HOME_PARTITION` at the
 launcher user's `/home/arduino` mountpoint, validates the image `/tmp`
 (1777, never chmod'ed) and creates a private root-only staging directory
@@ -862,12 +869,19 @@ drawing, and hands off by re-enabling/starting APPLaunch.
 `pi-gen/stage2/05-cardputerzero/03-run.sh` installs; Keyboard-Guide is already
 handled above, so stage 27 installs the other 13 from
 `stages/27-launcher/apps.tsv`. `LAUNCHER_APPS_MANIFEST` selects the manifest
-(absolute or repo-relative); each tab-separated row pins `package`, `version`,
-release `url`, `sha256`, the installed executable path and desktop-entry path.
-The host downloads missing/changed debs into `work/cardputerzero-apps`
-(`LAUNCHER_APPS_CACHE_DIR` overrides; cached files are reused only on an exact
-SHA256 match) and validates the archive, `Package`, `Version` and
-`Architecture: arm64` before staging. The chroot re-validates the staged
+(absolute or repo-relative); each tab-separated row defines `package`, GitHub
+repository, release asset prefix, the installed executable path and
+desktop-entry path. On every build the host queries the repository's releases
+API (`/releases?per_page=100`), and `resolve-release.py` picks the newest
+non-draft, non-prerelease release having exactly one asset named
+`<prefix><version>_m5stack1_arm64.deb`. It downloads that deb into
+`work/cardputerzero-apps` (`LAUNCHER_APPS_CACHE_DIR` overrides; cached files
+are reused only on an exact GitHub SHA256 digest match), verifies the GitHub
+digest when the API provides one (otherwise it records the downloaded file's
+SHA256), and reads the package `Version` from the deb's control data. The
+host validates the archive, `Package`, `Version` and `Architecture: arm64`
+before staging; the resolved versions are what `LAUNCHER_APPS` records in
+`/etc/buildinfo`. The chroot re-validates the staged
 manifest and debs, refuses any payload member owned by `applaunch` or
 Keyboard-Guide, snapshots the installed package versions, and installs:
 
@@ -892,13 +906,17 @@ Keyboard-Guide, snapshots the installed package versions, and installs:
 Afterwards the installer compares the pre/post snapshots and fails if any
 preinstalled package was removed or changed version (the manifest app
 packages and compat provider are exempt), or if any app is not
-`install ok installed` at the pinned version, its binary is not executable,
+`install ok installed` at the resolved version, its binary is not executable,
 its desktop entry is missing or its `Exec=` does not reference the binary,
 `applaunch` is no longer `hold ok installed`, `dpkg --audit` is non-empty or
 `apt-get check` fails. It logs `CardputerZero apps installed: <N> packages`;
 the host records the app summary, manifest SHA256 and compat pin in
-`/etc/buildinfo`. The build does not run an app updater and does not download
-latest releases at build time; all app versions are fixed by the manifest.
+`/etc/buildinfo`. The build does not run an app updater on the device; each
+new build resolves the latest releases again and `LAUNCHER_APPS` captures the
+versions that were actually installed. A manifest change (repository, asset
+prefix, binary or desktop path) changes `LAUNCHER_APPS_MANIFEST_SHA256`, while
+an upstream-only app release changes `LAUNCHER_APPS` without changing the
+static manifest hash.
 
 **Q permissions and update lock.** After package installation the stage:
 
@@ -1122,8 +1140,8 @@ virt-customize -a work/upstream/*/disk-sdcard.img2 --copy-in ./file:/opt/
   removes `/tmp` contents without changing the directory mode, does not clean
   the home partition and does not change its UUID. The host-side launcher
   source/build state lives in `work/launcher-src`, its SDK/third-party
-  download cache lives in `cache/launcher-github-source`, and the pinned app
-  debs are cached in `work/cardputerzero-apps` (all ignored by git; `--clean`
+  download cache lives in `cache/launcher-github-source`, and the latest
+  resolved app debs are cached in `work/cardputerzero-apps` (all ignored by git; `--clean`
   keeps `cache/`). The installed apps and apt-installed runtime dependencies
   stay in the rootfs; the compat provider remains in dpkg status and the app
   groups remain in `/etc/group`.
@@ -1187,8 +1205,9 @@ DT overlays, udev rules, key userspace files and `/etc/buildinfo` lines, plus
 an `## APPLaunch launcher` section (launcher buildinfo/files, platform
 marker, Q groups, update lock, LightDM/default-target links, top-level `/`,
 `/etc`, `/usr` ownership, LaunchWizard unit ordering/enable link/markers,
-Keyboard-Guide version/files, CardputerZero app manifest SHA, per-app
-version/status/binary/desktop presence, the compat provider, `arduino` shadow
+Keyboard-Guide version/files, CardputerZero app manifest SHA, resolved
+`LAUNCHER_APPS` versions, per-app version/status/binary/desktop presence, the
+compat provider, `arduino` shadow
 aging plus `passwd -R -S`/
 `chage -R -l`, buildinfo `LAUNCHER_FIRSTBOOT`/`LAUNCHER_KEYBOARD_GUIDE_VERSION`,
 Raspberry Pi OOBE artifact absence, `/tmp` mode and the home partition link),
@@ -1270,9 +1289,11 @@ root) and checks:
   last-change date. kiosk=no skips these checks;
 - both modes: the manifest is present and its SHA256 matches
   `LAUNCHER_APPS_MANIFEST_SHA256`; every manifest package is an arm64
-  `install ok installed` stanza at the pinned version, its binary is
+  `install ok installed` stanza at the version recorded in `LAUNCHER_APPS`,
+  its binary is
   executable, its desktop entry is a regular file whose `Exec=` references the
-  binary; `LAUNCHER_APPS` lists every `pkg=version` in manifest order; the
+  binary; `LAUNCHER_APPS` lists one resolved `pkg=version` per manifest entry
+  in manifest order; the
   compat provider is installed at `0~unoq1` with both `Provides`; the three
   app sudoers files are root:root 0440 with `%gpio` rules;
 - Raspberry Pi OOBE artifacts (`piwiz` autostart, `99-cardputerzero-firstboot.conf`/
@@ -1322,9 +1343,11 @@ verifier `--allow-disabled`/`VERIFY_ALLOW_DISABLED` contracts. It also checks
 the `files/LaunchWizard.service` content/permissions (Q ordering, no
 Plymouth/LightDM) and the config invariants (kiosk `arduino` account,
 `LAUNCHER_DEFAULT_PASSWORD=arduino`, Keyboard-Guide URL/version/SHA256
-consistency, and the `apps.tsv` manifest: 13 rows, six tab-separated columns,
-`https://...deb` URLs, SHA256 values and package-relative binary/desktop
-paths).
+consistency, and the `apps.tsv` definitions: 13 rows, five tab-separated
+columns, GitHub `owner/repo` entries, asset prefixes ending in `_`, and
+package-relative binary/desktop paths; resolver fixtures cover latest-stable
+selection, prerelease filtering, digest extraction and missing/ambiguous
+assets).
 `.github/workflows/full-build.yml` runs a `LAUNCHER_MASK_LIGHTDM`
 `yes`/`no` matrix, asserts stages 25/26/27/28 actually executed (no SKIP or
 disabled stage), that `LAUNCHER_LIGHTDM_STATE` is `masked`/`disabled` as

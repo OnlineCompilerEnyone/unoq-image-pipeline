@@ -37,13 +37,18 @@
 #     boot path untouched and skips LaunchWizard/Keyboard-Guide; the Q
 #     markers/groups/rules/update lock still apply.
 #
-# In both kiosk and desktop mode the pinned CardputerZero application release
-# debs from stages/27-launcher/apps.tsv are downloaded, SHA256-verified and
-# installed (Recorder, Compass, Camera, FactoryTest, Files, Music, IR-Chat,
-# Piano, IR-Remote, Cap CC1101 SubG-Chat/NFC, Cap LoRa-1262/GPS). Missing
-# runtime dependencies are installed with apt inside the chroot; the Cap
-# CC1101 packages' Raspberry Pi-only raspi-utils-* dependencies are satisfied
-# by a local compatibility provider because their binaries only use libgpiod.
+# In both kiosk and desktop mode the CardputerZero application release debs
+# listed in stages/27-launcher/apps.tsv are installed (Recorder, Compass,
+# Camera, FactoryTest, Files, Music, IR-Chat, Piano, IR-Remote, Cap CC1101
+# SubG-Chat/NFC, Cap LoRa-1262/GPS). Each build resolves each repository's
+# latest non-prerelease GitHub release, selects the single m5stack1 arm64 deb
+# matching the manifest's asset prefix, verifies the GitHub SHA256 digest when
+# provided and the package metadata, and records the resolved versions in
+# LAUNCHER_APPS. GH_TOKEN/GITHUB_TOKEN (if set) authenticates the release API
+# calls. Missing runtime dependencies are installed with apt inside the
+# chroot; the Cap CC1101 packages' Raspberry Pi-only raspi-utils-*
+# dependencies are satisfied by a local compatibility provider because their
+# binaries only use libgpiod.
 #
 # The rootfs /tmp stays mode 1777; the package and helper scripts are staged
 # in a private 0700 directory under it and removed on success and failure.
@@ -136,7 +141,7 @@ for helper in \
     [ -f "$helper" ] || die "missing stage 27 input: $helper"
 done
 
-# --- CardputerZero app manifest (pinned release debs) ------------------------
+# --- CardputerZero app definitions (latest release resolved per build) -------
 
 APPS_MANIFEST="${LAUNCHER_APPS_MANIFEST:-stages/27-launcher/apps.tsv}"
 case "$APPS_MANIFEST" in
@@ -152,27 +157,27 @@ APPS_MANIFEST_SHA256="$(sha256sum "$APPS_MANIFEST" | awk '{print $1}')"
 APPS_COUNT=0
 APPS_SUMMARY=""
 APP_PACKAGES=()
+APP_REPOS=()
+APP_PREFIXES=()
 APP_VERSIONS=()
-APP_URLS=()
 APP_SHAS=()
 APP_FILES=()
 APP_BINARIES=()
 APP_DESKTOPS=()
 declare -A seen_app_packages=()
-declare -A seen_app_files=()
 
 app_line_no=0
-while IFS=$'\t' read -r app_pkg app_ver app_url app_sha app_bin app_desktop app_extra ||
+while IFS=$'\t' read -r app_pkg app_repo app_prefix app_bin app_desktop app_extra ||
     [ -n "${app_pkg:-}" ]; do
     app_line_no=$((app_line_no + 1))
     case "$app_pkg" in
         '' | \#*) continue ;;
     esac
     [ -z "${app_extra:-}" ] ||
-        die "$APPS_MANIFEST:$app_line_no: expected 6 tab-separated columns"
-    [ -n "$app_ver" ] && [ -n "$app_url" ] && [ -n "$app_sha" ] &&
+        die "$APPS_MANIFEST:$app_line_no: expected 5 tab-separated columns"
+    [ -n "$app_repo" ] && [ -n "$app_prefix" ] &&
         [ -n "$app_bin" ] && [ -n "$app_desktop" ] ||
-        die "$APPS_MANIFEST:$app_line_no: expected package, version, url, sha256, binary, desktop"
+        die "$APPS_MANIFEST:$app_line_no: expected package, GitHub repository, asset prefix, binary, desktop"
     [[ "$app_pkg" =~ ^[a-z0-9][a-z0-9+.-]*$ ]] ||
         die "$APPS_MANIFEST:$app_line_no: invalid package name: $app_pkg"
     case "$app_pkg" in
@@ -180,15 +185,14 @@ while IFS=$'\t' read -r app_pkg app_ver app_url app_sha app_bin app_desktop app_
             die "$APPS_MANIFEST:$app_line_no: reserved package name in apps manifest: $app_pkg"
             ;;
     esac
-    [[ "$app_ver" =~ ^[A-Za-z0-9.+:~_-]+$ ]] ||
-        die "$APPS_MANIFEST:$app_line_no: invalid package version: $app_ver"
-    case "$app_url" in
-        https://*.deb) ;;
-        *) die "$APPS_MANIFEST:$app_line_no: app URL must be an https://...deb URL: $app_url" ;;
+    [[ "$app_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] ||
+        die "$APPS_MANIFEST:$app_line_no: invalid GitHub repository (owner/name): $app_repo"
+    [[ "$app_prefix" =~ ^[A-Za-z0-9._+-]+$ ]] ||
+        die "$APPS_MANIFEST:$app_line_no: invalid release asset prefix: $app_prefix"
+    case "$app_prefix" in
+        *_ ) ;;
+        *) die "$APPS_MANIFEST:$app_line_no: asset prefix must end with _: $app_prefix" ;;
     esac
-    [[ "$app_sha" =~ ^[0-9a-fA-F]{64}$ ]] ||
-        die "$APPS_MANIFEST:$app_line_no: malformed SHA256: $app_sha"
-    app_sha="$(printf '%s' "$app_sha" | tr '[:upper:]' '[:lower:]')"
     [[ "$app_bin" =~ ^[A-Za-z0-9._+@/-]+$ ]] && [ "${app_bin#/}" = "$app_bin" ] &&
         [[ "$app_bin" != *..* ]] ||
         die "$APPS_MANIFEST:$app_line_no: invalid binary path: $app_bin"
@@ -199,25 +203,11 @@ while IFS=$'\t' read -r app_pkg app_ver app_url app_sha app_bin app_desktop app_
         die "$APPS_MANIFEST:$app_line_no: duplicate package: $app_pkg"
     seen_app_packages["$app_pkg"]=1
 
-    app_file="${app_url##*/}"
-    app_file="${app_file%%\?*}"
-    case "$app_file" in
-        *.deb) ;;
-        *) die "$APPS_MANIFEST:$app_line_no: app URL has no .deb filename: $app_url" ;;
-    esac
-    [ -z "${seen_app_files[$app_file]:-}" ] ||
-        die "$APPS_MANIFEST:$app_line_no: duplicate asset filename: $app_file"
-    seen_app_files["$app_file"]=1
-
     APP_PACKAGES+=("$app_pkg")
-    APP_VERSIONS+=("$app_ver")
-    APP_URLS+=("$app_url")
-    APP_SHAS+=("$app_sha")
-    APP_FILES+=("$app_file")
+    APP_REPOS+=("$app_repo")
+    APP_PREFIXES+=("$app_prefix")
     APP_BINARIES+=("$app_bin")
     APP_DESKTOPS+=("$app_desktop")
-    [ -z "$APPS_SUMMARY" ] || APPS_SUMMARY+=","
-    APPS_SUMMARY+="$app_pkg=$app_ver"
     APPS_COUNT=$((APPS_COUNT + 1))
 done <"$APPS_MANIFEST"
 [ "$APPS_COUNT" -gt 0 ] || die "CardputerZero apps manifest is empty: $APPS_MANIFEST"
@@ -399,38 +389,89 @@ else
     log "LAUNCHER_KIOSK=no: skipping Keyboard-Guide staging and LaunchWizard first-boot flow"
 fi
 
-# --- Obtain CardputerZero app packages on the build host --------------------
+# --- Resolve and obtain the latest CardputerZero app packages ---------------
+
+# The manifest describes each app (repository, asset prefix, installed paths);
+# every build resolves its repository's latest non-prerelease GitHub release.
+# The resolved package version comes from the downloaded deb's control data and
+# is recorded in /etc/buildinfo as LAUNCHER_APPS. The static manifest SHA256
+# identifies the app definitions, not the versions chosen in a particular run.
 
 APPS_CACHE_DIR="${LAUNCHER_APPS_CACHE_DIR:-$WORK_DIR/cardputerzero-apps}"
 mkdir -p "$APPS_CACHE_DIR"
-log "CardputerZero apps: $APPS_COUNT packages from $APPS_MANIFEST (sha256 $APPS_MANIFEST_SHA256)"
+log "CardputerZero apps: $APPS_COUNT packages from $APPS_MANIFEST (sha256 $APPS_MANIFEST_SHA256; resolving latest GitHub releases)"
+require_cmd curl
+require_cmd python3
+api_auth_args=()
+api_token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+if [ -n "$api_token" ]; then
+    api_auth_args=(-H "Authorization: Bearer $api_token")
+fi
+declare -A seen_app_files=()
 for ((app_i = 0; app_i < APPS_COUNT; app_i++)); do
     app_pkg="${APP_PACKAGES[$app_i]}"
-    app_ver="${APP_VERSIONS[$app_i]}"
-    app_url="${APP_URLS[$app_i]}"
-    app_sha="${APP_SHAS[$app_i]}"
-    app_file="${APP_FILES[$app_i]}"
-    app_deb="$APPS_CACHE_DIR/$app_file"
+    app_repo="${APP_REPOS[$app_i]}"
+    app_prefix="${APP_PREFIXES[$app_i]}"
+    api_json="$APPS_CACHE_DIR/.release-$app_pkg.json"
+    log "Resolving latest release: $app_pkg ($app_repo)"
+    if ! curl -fsSL --retry 5 --retry-all-errors --connect-timeout 15 --max-time 120 \
+        -H 'Accept: application/vnd.github+json' \
+        ${api_auth_args[@]+"${api_auth_args[@]}"} \
+        -o "$api_json" \
+        "https://api.github.com/repos/$app_repo/releases?per_page=100"; then
+        rm -f "$api_json"
+        die "failed to query GitHub releases for $app_pkg ($app_repo)"
+    fi
+    if ! resolved="$(python3 "$STAGE_DIR/resolve-release.py" "$api_json" "$app_prefix" 2>&1)"; then
+        rm -f "$api_json"
+        die "failed to resolve latest release for $app_pkg: $resolved"
+    fi
+    rm -f "$api_json"
+    IFS=$'\t' read -r app_file app_url app_sha app_tag <<<"$resolved"
+    if [ "$app_sha" = "-" ]; then
+        app_sha=""
+    fi
+    case "$app_file" in
+        '' | */* | *..*) die "resolver returned an invalid asset filename for $app_pkg: $app_file" ;;
+    esac
+    [ -z "${seen_app_files[$app_file]:-}" ] ||
+        die "duplicate resolved asset filename: $app_file"
+    seen_app_files["$app_file"]=1
+    case "$app_url" in
+        https://github.com/*.deb) ;;
+        *) die "resolver returned an unsupported download URL for $app_pkg: $app_url" ;;
+    esac
+    if [ -n "$app_sha" ]; then
+        [[ "$app_sha" =~ ^[0-9a-f]{64}$ ]] ||
+            die "resolver returned a malformed SHA256 digest for $app_pkg"
+    fi
 
-    if [ -f "$app_deb" ] &&
+    app_deb="$APPS_CACHE_DIR/$app_file"
+    if [ -f "$app_deb" ] && [ -n "$app_sha" ] &&
         [ "$(sha256sum "$app_deb" | awk '{print $1}')" = "$app_sha" ]; then
-        log "Using cached app package: $app_pkg $app_ver"
+        log "Using cached app package: $app_pkg ($app_file)"
     else
-        require_cmd curl
-        log "Downloading app package: $app_pkg $app_ver ($app_url)"
+        log "Downloading latest app package: $app_pkg ($app_tag; $app_url)"
         if ! curl -fsSL --retry 5 --retry-all-errors --connect-timeout 15 --max-time 600 \
             -o "$app_deb.tmp" -L "$app_url"; then
             rm -f "$app_deb.tmp"
             die "failed to download app package: $app_pkg ($app_url)"
         fi
         actual_sha="$(sha256sum "$app_deb.tmp" | awk '{print $1}')"
-        if [ "$actual_sha" != "$app_sha" ]; then
+        if [ -n "$app_sha" ] && [ "$actual_sha" != "$app_sha" ]; then
             rm -f "$app_deb.tmp"
-            die "app package sha256 mismatch for $app_pkg: expected $app_sha, got $actual_sha"
+            die "app package sha256 mismatch for $app_pkg: GitHub digest $app_sha, downloaded $actual_sha"
         fi
         mv -f "$app_deb.tmp" "$app_deb"
     fi
 
+    actual_sha="$(sha256sum "$app_deb" | awk '{print $1}')"
+    if [ -n "$app_sha" ] && [ "$actual_sha" != "$app_sha" ]; then
+        die "app package sha256 mismatch for $app_pkg: GitHub digest $app_sha, got $actual_sha"
+    fi
+    if [ -z "$app_sha" ]; then
+        log "GitHub API returned no sha256 digest for $app_pkg; using downloaded sha256 $actual_sha"
+    fi
     dpkg-deb --info "$app_deb" >/dev/null 2>&1 ||
         die "not a valid Debian package: $app_deb"
     got_pkg="$(dpkg-deb -f "$app_deb" Package)"
@@ -438,11 +479,17 @@ for ((app_i = 0; app_i < APPS_COUNT; app_i++)); do
     got_arch="$(dpkg-deb -f "$app_deb" Architecture)"
     [ "$got_pkg" = "$app_pkg" ] ||
         die "app package name '$got_pkg' does not match manifest package '$app_pkg'"
-    [ "$got_ver" = "$app_ver" ] ||
-        die "app package version '$got_ver' does not match manifest version '$app_ver' for $app_pkg"
+    [ -n "$got_ver" ] && [[ "$got_ver" =~ ^[A-Za-z0-9.+:~_-]+$ ]] ||
+        die "invalid app package version '$got_ver' for $app_pkg"
     [ "$got_arch" = "arm64" ] ||
         die "unexpected app package architecture '$got_arch' for $app_pkg (expected arm64)"
-    log "App package verified: $app_pkg $app_ver arm64 ($app_file)"
+
+    APP_VERSIONS+=("$got_ver")
+    APP_SHAS+=("$actual_sha")
+    APP_FILES+=("$app_file")
+    [ -z "$APPS_SUMMARY" ] || APPS_SUMMARY+=","
+    APPS_SUMMARY+="$app_pkg=$got_ver"
+    log "Resolved app package: $app_pkg $got_ver arm64 (release ${app_tag:-unknown}; $app_file)"
 done
 
 # --- Mount rootfs and the separate home partition ---------------------------
