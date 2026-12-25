@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# Verify the EFI boot layout on the image's EFI System Partition
-# (disk-sdcard.img1). Loop-mounts the FAT ESP read-only, so this must run as
-# root (in CI: `sudo ./tests/verify-efi.sh`).
+# Verify the EFI boot layout installed by the upstream CardputerQ installer on
+# the image's EFI System Partition (disk-sdcard.img1). Loop-mounts the FAT ESP
+# read-only, so this must run as root (in CI: `sudo ./tests/verify-efi.sh`).
 #
 # Usage: ./tests/verify-efi.sh [--allow-disabled] [ESP_IMAGE]
 #

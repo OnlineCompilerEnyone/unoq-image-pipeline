@@ -3,11 +3,12 @@
 # 25-cardputerzeroq: build and install the CardputerZeroQ drivers from
 # m5stack-linux-dtoverlays (CPQ_REF; default main = latest upstream) into the rootfs.
 #
-# The modules are built inside the arm64 chroot against the image's own
-# kernel headers (linux-headers-<kver> from the Arduino apt repo), with the
-# image's gcc, so vermagic matches the kernel the image boots. The headers
-# package ships arm64 host tools (fixdep, modpost), so a cross build on the
-# x86_64 runner would not work without rebuilding them.
+# The rootfs and the ESP (mounted at /boot/efi inside the chroot) are both
+# mounted first; the upstream modules/CardputerQ/install.sh entry point then
+# builds/installs the drivers and performs the boot/system adjustments
+# (merged DTB, systemd-boot entry, video= kernel option, boot-mode helper).
+# Keeping the install logic upstream means the same path runs online on a
+# booted CardputerQ and offline in this image-build chroot.
 #
 # Installed into the rootfs:
 # Modules are built for the boot kernel (and CPQ_KVERS, if set):
@@ -22,9 +23,8 @@
 #   - udev rules, keymap, uapi header, audio UCM/WirePlumber/GPIO service,
 #     userspace tools              /usr/local/bin/
 #
-# The boot kernel's stock DTB + video/sound overlay + CardputerQ overlays
-# are merged into one complete DTB (QRB2210's systemd-boot flow does not load
-# .dtbo files) and copied to work/cardputerzeroq-efi/ for stage 26-efi-boot.
+# Stage 26-efi-boot only verifies the resulting ESP layout and records the EFI
+# provenance; it no longer performs any boot configuration writes.
 #
 set -euo pipefail
 
@@ -42,9 +42,10 @@ if [ "${CPQ_ENABLE:-yes}" != "yes" ]; then
     exit 0
 fi
 
-require_cmd git mount umount chroot mountpoint awk install
+require_cmd git mount umount chroot mountpoint awk install find
 [ -n "${CPQ_REPO_URL:-}" ] || die "CPQ_REPO_URL is not set"
 CPQ_REF="${CPQ_REF:-main}"
+[ -n "${ESP_PARTITION:-}" ] || die "ESP_PARTITION is not set"
 
 SUDO=()
 if [ "$(id -u)" -ne 0 ]; then
@@ -59,11 +60,6 @@ fi
 # linux-image-7.2.11-arduino1+ -> 7.2.11-arduino1+. It must be installed.
 BOOT_KVER="${KERNEL#linux-image-}"
 [ -n "$BOOT_KVER" ] || die "cannot derive the kernel version from KERNEL=$KERNEL"
-
-# A failed earlier run must not leave a stale merged DTB that stage 26 could
-# install on a later --only 26-efi-boot run.
-EFI_WORK="$WORK_DIR/cardputerzeroq-efi"
-"${SUDO[@]}" rm -rf "$EFI_WORK"
 
 # --- Fetch the driver source on the build host ------------------------------
 SRC="$WORK_DIR/cardputerzeroq-src"
@@ -108,10 +104,38 @@ else
     PATCH_LIST="none"
 fi
 
-# --- Build and install inside the chroot ------------------------------------
+# --- Mount rootfs + ESP and install inside the chroot -----------------------
 MNT="$WORK_DIR/rootfs"
-trap 'chroot_teardown "$MNT"' EXIT
+ESP_IMG="$(dirname "$ROOTFS_IMG")/$ESP_PARTITION"
+if [ ! -f "$ESP_IMG" ]; then
+    ESP_IMG="$(find "$EXTRACT_DIR" -type f -name "$ESP_PARTITION" -print -quit 2>/dev/null || true)"
+fi
+[ -n "$ESP_IMG" ] && [ -f "$ESP_IMG" ] || die "ESP image not found: $ESP_PARTITION"
+ESP_MNT="$MNT/boot/efi"
+cleanup() {
+    local rc=0
+    set +e
+    if mountpoint -q "$ESP_MNT" 2>/dev/null; then
+        "${SUDO[@]}" umount "$ESP_MNT" || {
+            warn "failed to unmount $ESP_MNT; trying lazy unmount"
+            "${SUDO[@]}" umount -l "$ESP_MNT" 2>/dev/null || rc=1
+        }
+    fi
+    chroot_teardown "$MNT"
+    local sub
+    for sub in "$MNT/dev/pts" "$MNT/dev" "$MNT/proc" "$MNT/sys" "$MNT"; do
+        if mountpoint -q "$sub" 2>/dev/null; then
+            warn "failed to unmount $sub"
+            rc=1
+        fi
+    done
+    return "$rc"
+}
+trap 'rc=$?; cleanup || true; exit "$rc"' EXIT
 chroot_setup "$ROOTFS_IMG" "$MNT"
+log "Mounting ESP $ESP_IMG on $ESP_MNT"
+"${SUDO[@]}" mkdir -p "$ESP_MNT"
+"${SUDO[@]}" mount -o loop "$ESP_IMG" "$ESP_MNT"
 
 # Build for the boot kernel by default. CPQ_KVERS (comma or space separated)
 # adds other kernels installed in the image; the boot kernel must be listed.
@@ -139,14 +163,10 @@ chroot_run "$MNT" \
     BOOT_KVER="$BOOT_KVER" \
     CPQ_KEEP_BUILD_DEPS="${CPQ_KEEP_BUILD_DEPS:-no}" \
     CPQ_BUILD_PACKAGES="${CPQ_BUILD_PACKAGES:-}" \
+    CPQ_EFI_ENTRY="${CPQ_EFI_ENTRY:-cardputerzeroq.conf}" \
+    CPQ_EFI_TIMEOUT="${CPQ_EFI_TIMEOUT:-0}" \
+    CPQ_EFI_VIDEO="${CPQ_EFI_VIDEO:-}" \
     /bin/bash "$BUILD_DIR/build-in-chroot.sh" "$BUILD_DIR"
-
-# Export the merged boot-kernel DTB for stage 26-efi-boot. It lives in the
-# chroot's build dir, so copy it to work/ before the build dir is removed.
-MERGED_DTB="$BUILD_DIR/efi/qrb2210-arduino-imola-cardputerzeroq.dtb"
-"${SUDO[@]}" install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "$EFI_WORK"
-"${SUDO[@]}" install -m 0644 -o "$(id -u)" -g "$(id -g)" \
-    "$MNT$MERGED_DTB" "$EFI_WORK/qrb2210-arduino-imola-cardputerzeroq.dtb"
 
 "${SUDO[@]}" rm -rf "$MNT$BUILD_DIR"
 
@@ -163,6 +183,6 @@ buildinfo_compose "$MNT/etc/buildinfo" "$BUILDINFO_CPQ_DRIVER_DROP" \
 rm -f "$BUILDINFO_TMP"
 
 "${SUDO[@]}" sync
-chroot_teardown "$MNT"
+cleanup || die "failed to unmount ESP/rootfs"
 trap - EXIT
-log "CardputerZeroQ drivers installed for: $KVERS"
+log "CardputerZeroQ drivers installed for: $KVERS (boot configuration applied by upstream installer)"

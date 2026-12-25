@@ -2,9 +2,10 @@ name: Full build (hosted runner)
 
 # Test workflow for the whole pipeline on a GitHub-hosted runner.
 # It needs ~30 GiB free after cleanup, loop mounts, and arm64 binfmt.
-# Stage 25-cardputerzeroq builds and installs the CardputerZeroQ driver
-# stack and merges its EFI DTB; stage 26-efi-boot configures the ESP boot
-# entry; stage 27-launcher cross-builds and installs APPLaunch and applies the
+# Stage 25-cardputerzeroq mounts rootfs + ESP and delegates driver and boot
+# installation to the pinned upstream modules/CardputerQ installer; stage
+# 26-efi-boot verifies the ESP boot layout and records EFI provenance.
+# Stage 27-launcher cross-builds and installs APPLaunch and applies the
 # Q boot/permission/update policy, including the LaunchWizard first-boot flow
 # (keyboard guide -> account/password setup -> APPLaunch handoff) and the
 # pinned Keyboard-Guide deb; stage 28-devcfg installs the SE0-SPI devcfg
@@ -153,7 +154,7 @@ jobs:
 
       # Loop-mounts the ESP (disk-sdcard.img1) read-only and checks
       # loader.conf, the CardputerZeroQ boot entry and merged DTB, and the
-      # stock default-device-tree fallback entry left by stage 26-efi-boot.
+      # stock default-device-tree fallback entry left by the upstream install.
       - name: Verify EFI boot layout
         run: sudo ./tests/verify-efi.sh
 

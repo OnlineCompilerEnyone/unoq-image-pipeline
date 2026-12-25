@@ -34,8 +34,8 @@ Stages:
   00-fetch       Download and verify the upstream tar
   10-extract     Unpack it and locate the rootfs ext4 image
   20-customize   Mount, chroot, install packages, apply the overlay
-  25-cardputerzeroq  Build and install the CardputerZeroQ drivers
-  26-efi-boot    Configure systemd-boot: CardputerZeroQ DTB default, stock fallback
+  25-cardputerzeroq  Mount rootfs+ESP; upstream installs drivers + boot config
+  26-efi-boot    Verify the ESP boot layout and record EFI provenance
   27-launcher    Build/fetch APPLaunch, LightDM disable/mask, Q kiosk policy
   28-devcfg      Install SPI devcfg payload; map devcfg_a/b in flash rawprogram XML
   30-clean       Remove machine-specific state, fsck the image
