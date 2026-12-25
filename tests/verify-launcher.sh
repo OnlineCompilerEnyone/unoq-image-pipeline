@@ -37,8 +37,14 @@
 #   - the image-owned platform marker /etc/applaunch/platform is root:root
 #     0644 in a root:root 0755 directory containing exactly cardputerq or
 #     cardputerq\n (NUL/CRLF rejected)
+#   - CardputerZero apps from LAUNCHER_APPS_MANIFEST are installed at their
+#     pinned versions (arm64, install ok installed) with executable binaries,
+#     desktop entries whose Exec references the binary, matching
+#     LAUNCHER_APPS/MANIFEST_SHA256 buildinfo, the raspi-utils compat provider,
+#     and the packaged %gpio sudoers files
 #   - Q permission model: cpq-network/cpq-rfkill groups contain only the
-#     launcher user; arduino is in audio/video/input/gpiod; the dedicated
+#     launcher user; arduino is in audio/video/input/gpiod plus gpio and
+#     factory-test; the dedicated
 #     polkit rule (four NetworkManager actions) and rfkill udev rule exist
 #     with the expected content, and /etc, /run and vendor udev rules are
 #     checked for later GROUP/MODE overrides; cpq-audio-gpio.service has the
@@ -144,6 +150,11 @@ LAUNCHER_KIOSK="${LAUNCHER_KIOSK:-yes}"
 LAUNCHER_MASK_LIGHTDM="${LAUNCHER_MASK_LIGHTDM:-yes}"
 KEYBOARD_GUIDE_ENABLE="${KEYBOARD_GUIDE_ENABLE:-}"
 KEYBOARD_GUIDE_VERSION="${KEYBOARD_GUIDE_VERSION:-}"
+LAUNCHER_APPS_MANIFEST="${LAUNCHER_APPS_MANIFEST:-stages/27-launcher/apps.tsv}"
+case "$LAUNCHER_APPS_MANIFEST" in
+    /*) APPS_MANIFEST="$LAUNCHER_APPS_MANIFEST" ;;
+    *) APPS_MANIFEST="$(pwd)/$LAUNCHER_APPS_MANIFEST" ;;
+esac
 
 HELPERS_DIR="$(pwd)/stages/27-launcher"
 LIGHTDM_HELPER="$HELPERS_DIR/lightdm-state.sh"
@@ -581,7 +592,7 @@ check_dedicated_group() {
 for group in audio video input gpiod; do
     check_user_group "$group"
 done
-for group in cpq-network cpq-rfkill; do
+for group in gpio factory-test cpq-network cpq-rfkill; do
     check_dedicated_group "$group"
 done
 
@@ -1103,6 +1114,157 @@ else
     note "LAUNCHER_KIOSK=no: skipping Q factory account state checks"
 fi
 
+# --- CardputerZero applications ---------------------------------------------
+
+echo "==> CardputerZero applications"
+APPS_COMPAT_PACKAGE="cardputerq-raspi-utils-compat"
+APPS_COMPAT_VERSION="0~unoq1"
+APPS_COMPAT_EXPECTED="$APPS_COMPAT_PACKAGE=$APPS_COMPAT_VERSION"
+APPS_EXPECTED_SUMMARY=""
+APPS_COUNT=0
+APPS_MANIFEST_SHA256=""
+if [ -f "$APPS_MANIFEST" ]; then
+    APPS_MANIFEST_SHA256="$(sha256sum "$APPS_MANIFEST" | awk '{print $1}')"
+    ok "apps manifest present: $APPS_MANIFEST"
+else
+    fail "missing CardputerZero apps manifest: $APPS_MANIFEST"
+fi
+if [ -n "$APPS_MANIFEST_SHA256" ] &&
+    [ "$(buildinfo_val LAUNCHER_APPS_MANIFEST_SHA256)" = "$APPS_MANIFEST_SHA256" ]; then
+    ok "buildinfo LAUNCHER_APPS_MANIFEST_SHA256 matches manifest"
+else
+    fail "buildinfo LAUNCHER_APPS_MANIFEST_SHA256 does not match $APPS_MANIFEST"
+fi
+
+app_line_no=0
+while IFS=$'\t' read -r app_pkg app_ver app_url app_sha app_bin app_desktop app_extra ||
+    [ -n "${app_pkg:-}" ]; do
+    app_line_no=$((app_line_no + 1))
+    case "$app_pkg" in
+        '' | \#*) continue ;;
+    esac
+    app_row_ok=1
+    [ -z "${app_extra:-}" ] || {
+        fail "apps manifest:$app_line_no: expected 6 tab-separated columns"
+        app_row_ok=0
+    }
+    [ -n "$app_ver" ] && [ -n "$app_url" ] && [ -n "$app_sha" ] &&
+        [ -n "$app_bin" ] && [ -n "$app_desktop" ] || {
+        fail "apps manifest:$app_line_no: incomplete manifest row"
+        app_row_ok=0
+    }
+    if [ "$app_row_ok" -ne 1 ]; then
+        continue
+    fi
+    [[ "$app_bin" =~ ^[A-Za-z0-9._+@/-]+$ ]] && [ "${app_bin#/}" = "$app_bin" ] &&
+        [[ "$app_bin" != *..* ]] || {
+        fail "apps manifest:$app_line_no: invalid binary path: $app_bin"
+        continue
+    }
+    [[ "$app_desktop" =~ ^[A-Za-z0-9._+@/-]+$ ]] && [ "${app_desktop#/}" = "$app_desktop" ] &&
+        [[ "$app_desktop" != *..* ]] || {
+        fail "apps manifest:$app_line_no: invalid desktop path: $app_desktop"
+        continue
+    }
+    [ -z "$APPS_EXPECTED_SUMMARY" ] || APPS_EXPECTED_SUMMARY+=","
+    APPS_EXPECTED_SUMMARY+="$app_pkg=$app_ver"
+    APPS_COUNT=$((APPS_COUNT + 1))
+
+    app_stanza=""
+    if [ -f "$STATUS_FILE" ]; then
+        app_stanza="$(awk -v p="$app_pkg" '
+            BEGIN { RS = "" }
+            index($0, "Package: " p "\n") == 1 { print; exit }
+        ' "$STATUS_FILE")"
+    fi
+    if [ -n "$app_stanza" ]; then
+        ok "dpkg: package $app_pkg present"
+    else
+        fail "dpkg: package $app_pkg not installed"
+    fi
+    app_inst_ver="$(printf '%s\n' "$app_stanza" | awk '$1 == "Version:" { print $2; exit }')"
+    app_inst_arch="$(printf '%s\n' "$app_stanza" | awk '$1 == "Architecture:" { print $2; exit }')"
+    app_inst_status="$(printf '%s\n' "$app_stanza" | awk '/^Status: / { sub(/^Status: /, ""); print; exit }')"
+    if [ "$app_inst_ver" = "$app_ver" ]; then
+        ok "$app_pkg version matches manifest ($app_ver)"
+    else
+        fail "$app_pkg version ${app_inst_ver:-missing} != manifest $app_ver"
+    fi
+    if [ "$app_inst_arch" = "arm64" ]; then
+        ok "$app_pkg architecture: arm64"
+    else
+        fail "$app_pkg architecture ${app_inst_arch:-missing} != arm64"
+    fi
+    if [ "$app_inst_status" = "install ok installed" ]; then
+        ok "$app_pkg Status: install ok installed"
+    else
+        fail "$app_pkg Status is '${app_inst_status:-missing}', expected 'install ok installed'"
+    fi
+    check_exec "$app_bin"
+    check_file "$app_desktop"
+    if [ -f "$MNT/$app_desktop" ] && [ ! -L "$MNT/$app_desktop" ]; then
+        app_desktop_exec="$(grep -m1 '^Exec=' "$MNT/$app_desktop" || true)"
+        case "$app_desktop_exec" in
+            *"$app_bin"*) ok "$app_pkg desktop Exec references /$app_bin" ;;
+            *) fail "$app_pkg desktop Exec does not reference /$app_bin: ${app_desktop_exec:-missing Exec}" ;;
+        esac
+    fi
+done <"$APPS_MANIFEST"
+
+if [ "$APPS_COUNT" -gt 0 ]; then
+    if [ "$(buildinfo_val LAUNCHER_APPS)" = "$APPS_EXPECTED_SUMMARY" ]; then
+        ok "buildinfo LAUNCHER_APPS matches manifest ($APPS_COUNT packages)"
+    else
+        fail "buildinfo LAUNCHER_APPS is '$(buildinfo_val LAUNCHER_APPS)', expected '$APPS_EXPECTED_SUMMARY'"
+    fi
+else
+    fail "CardputerZero apps manifest is empty: $APPS_MANIFEST"
+fi
+if [ "$(buildinfo_val LAUNCHER_APPS_COMPAT)" = "$APPS_COMPAT_EXPECTED" ]; then
+    ok "buildinfo LAUNCHER_APPS_COMPAT matches $APPS_COMPAT_EXPECTED"
+else
+    fail "buildinfo LAUNCHER_APPS_COMPAT is '$(buildinfo_val LAUNCHER_APPS_COMPAT)', expected '$APPS_COMPAT_EXPECTED'"
+fi
+
+compat_stanza=""
+if [ -f "$STATUS_FILE" ]; then
+    compat_stanza="$(awk -v p="$APPS_COMPAT_PACKAGE" '
+        BEGIN { RS = "" }
+        index($0, "Package: " p "\n") == 1 { print; exit }
+    ' "$STATUS_FILE")"
+fi
+if [ -n "$compat_stanza" ]; then
+    ok "dpkg: compatibility provider $APPS_COMPAT_PACKAGE present"
+else
+    fail "dpkg: compatibility provider $APPS_COMPAT_PACKAGE not installed"
+fi
+compat_ver="$(printf '%s\n' "$compat_stanza" | awk '$1 == "Version:" { print $2; exit }')"
+compat_status="$(printf '%s\n' "$compat_stanza" | awk '/^Status: / { sub(/^Status: /, ""); print; exit }')"
+compat_provides="$(printf '%s\n' "$compat_stanza" | awk '/^Provides: / { sub(/^Provides: /, ""); print; exit }')"
+if [ "$compat_ver" = "$APPS_COMPAT_VERSION" ]; then
+    ok "$APPS_COMPAT_PACKAGE version matches $APPS_COMPAT_VERSION"
+else
+    fail "$APPS_COMPAT_PACKAGE version ${compat_ver:-missing} != $APPS_COMPAT_VERSION"
+fi
+if [ "$compat_status" = "install ok installed" ]; then
+    ok "$APPS_COMPAT_PACKAGE Status: install ok installed"
+else
+    fail "$APPS_COMPAT_PACKAGE Status is '${compat_status:-missing}', expected 'install ok installed'"
+fi
+if [[ "$compat_provides" == *raspi-utils-dt* ]] &&
+    [[ "$compat_provides" == *raspi-utils-core* ]]; then
+    ok "$APPS_COMPAT_PACKAGE provides raspi-utils-dt and raspi-utils-core"
+else
+    fail "$APPS_COMPAT_PACKAGE does not provide both raspi-utils-dt and raspi-utils-core"
+fi
+for app_sudoer in \
+    etc/sudoers.d/m5cardputerzero-cap-cc1101-nfc \
+    etc/sudoers.d/m5cardputerzero-cap-cc1101-subg-chat \
+    etc/sudoers.d/m5cardputerzero-cap-lora-1262-gps; do
+    check_managed_file "$app_sudoer" "440"
+    check_contains "$app_sudoer" '%gpio ALL=(root) NOPASSWD: /usr/share/APPLaunch/bin/'
+done
+
 # --- Raspberry Pi OOBE artifacts (must stay absent) -------------------------
 
 echo "==> no Raspberry Pi OOBE artifacts"
@@ -1409,7 +1571,8 @@ for key in LAUNCHER_PACKAGE LAUNCHER_VERSION LAUNCHER_SHA256 LAUNCHER_SOURCE \
     LAUNCHER_MASK_LIGHTDM LAUNCHER_LIGHTDM_STATE LAUNCHER_LIGHTDM_PREMASKED \
     LAUNCHER_PLATFORM LAUNCHER_FIRSTBOOT LAUNCHER_KEYBOARD_GUIDE_VERSION \
     LAUNCHER_ADBD_BEFORE LAUNCHER_ADBD_AFTER \
-    LAUNCHER_ADB_KEYS_BEFORE LAUNCHER_ADB_KEYS_AFTER; do
+    LAUNCHER_ADB_KEYS_BEFORE LAUNCHER_ADB_KEYS_AFTER \
+    LAUNCHER_APPS LAUNCHER_APPS_MANIFEST_SHA256 LAUNCHER_APPS_COMPAT; do
     val="$(buildinfo_val "$key")"
     if [ -n "$val" ]; then
         ok "/etc/buildinfo: $key=$val"

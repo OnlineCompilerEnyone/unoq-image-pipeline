@@ -37,12 +37,21 @@
 #     boot path untouched and skips LaunchWizard/Keyboard-Guide; the Q
 #     markers/groups/rules/update lock still apply.
 #
+# In both kiosk and desktop mode the pinned CardputerZero application release
+# debs from stages/27-launcher/apps.tsv are downloaded, SHA256-verified and
+# installed (Recorder, Compass, Camera, FactoryTest, Files, Music, IR-Chat,
+# Piano, IR-Remote, Cap CC1101 SubG-Chat/NFC, Cap LoRa-1262/GPS). Missing
+# runtime dependencies are installed with apt inside the chroot; the Cap
+# CC1101 packages' Raspberry Pi-only raspi-utils-* dependencies are satisfied
+# by a local compatibility provider because their binaries only use libgpiod.
+#
 # The rootfs /tmp stays mode 1777; the package and helper scripts are staged
 # in a private 0700 directory under it and removed on success and failure.
 #
 # Provenance is rewritten in /etc/buildinfo as LAUNCHER_* keys (idempotent on
 # rerun; see lib/buildinfo.sh), including LAUNCHER_FIRSTBOOT and
-# LAUNCHER_KEYBOARD_GUIDE_VERSION.
+# LAUNCHER_KEYBOARD_GUIDE_VERSION, plus LAUNCHER_APPS,
+# LAUNCHER_APPS_MANIFEST_SHA256 and LAUNCHER_APPS_COMPAT.
 #
 set -euo pipefail
 
@@ -126,6 +135,92 @@ for helper in \
     "$STAGE_DIR/files/cardputerq-console-gui.service"; do
     [ -f "$helper" ] || die "missing stage 27 input: $helper"
 done
+
+# --- CardputerZero app manifest (pinned release debs) ------------------------
+
+APPS_MANIFEST="${LAUNCHER_APPS_MANIFEST:-stages/27-launcher/apps.tsv}"
+case "$APPS_MANIFEST" in
+    /*) ;;
+    *) APPS_MANIFEST="$REPO_ROOT/$APPS_MANIFEST" ;;
+esac
+[ -f "$APPS_MANIFEST" ] || die "CardputerZero apps manifest not found: $APPS_MANIFEST"
+[ -r "$APPS_MANIFEST" ] || die "CardputerZero apps manifest is not readable: $APPS_MANIFEST"
+
+APPS_COMPAT_PACKAGE="cardputerq-raspi-utils-compat"
+APPS_COMPAT_VERSION="0~unoq1"
+APPS_MANIFEST_SHA256="$(sha256sum "$APPS_MANIFEST" | awk '{print $1}')"
+APPS_COUNT=0
+APPS_SUMMARY=""
+APP_PACKAGES=()
+APP_VERSIONS=()
+APP_URLS=()
+APP_SHAS=()
+APP_FILES=()
+APP_BINARIES=()
+APP_DESKTOPS=()
+declare -A seen_app_packages=()
+declare -A seen_app_files=()
+
+app_line_no=0
+while IFS=$'\t' read -r app_pkg app_ver app_url app_sha app_bin app_desktop app_extra ||
+    [ -n "${app_pkg:-}" ]; do
+    app_line_no=$((app_line_no + 1))
+    case "$app_pkg" in
+        '' | \#*) continue ;;
+    esac
+    [ -z "${app_extra:-}" ] ||
+        die "$APPS_MANIFEST:$app_line_no: expected 6 tab-separated columns"
+    [ -n "$app_ver" ] && [ -n "$app_url" ] && [ -n "$app_sha" ] &&
+        [ -n "$app_bin" ] && [ -n "$app_desktop" ] ||
+        die "$APPS_MANIFEST:$app_line_no: expected package, version, url, sha256, binary, desktop"
+    [[ "$app_pkg" =~ ^[a-z0-9][a-z0-9+.-]*$ ]] ||
+        die "$APPS_MANIFEST:$app_line_no: invalid package name: $app_pkg"
+    case "$app_pkg" in
+        applaunch | m5cardputerzero-keyboard-guide | "$APPS_COMPAT_PACKAGE")
+            die "$APPS_MANIFEST:$app_line_no: reserved package name in apps manifest: $app_pkg"
+            ;;
+    esac
+    [[ "$app_ver" =~ ^[A-Za-z0-9.+:~_-]+$ ]] ||
+        die "$APPS_MANIFEST:$app_line_no: invalid package version: $app_ver"
+    case "$app_url" in
+        https://*.deb) ;;
+        *) die "$APPS_MANIFEST:$app_line_no: app URL must be an https://...deb URL: $app_url" ;;
+    esac
+    [[ "$app_sha" =~ ^[0-9a-fA-F]{64}$ ]] ||
+        die "$APPS_MANIFEST:$app_line_no: malformed SHA256: $app_sha"
+    app_sha="$(printf '%s' "$app_sha" | tr '[:upper:]' '[:lower:]')"
+    [[ "$app_bin" =~ ^[A-Za-z0-9._+@/-]+$ ]] && [ "${app_bin#/}" = "$app_bin" ] &&
+        [[ "$app_bin" != *..* ]] ||
+        die "$APPS_MANIFEST:$app_line_no: invalid binary path: $app_bin"
+    [[ "$app_desktop" =~ ^[A-Za-z0-9._+@/-]+$ ]] && [ "${app_desktop#/}" = "$app_desktop" ] &&
+        [[ "$app_desktop" != *..* ]] ||
+        die "$APPS_MANIFEST:$app_line_no: invalid desktop path: $app_desktop"
+    [ -z "${seen_app_packages[$app_pkg]:-}" ] ||
+        die "$APPS_MANIFEST:$app_line_no: duplicate package: $app_pkg"
+    seen_app_packages["$app_pkg"]=1
+
+    app_file="${app_url##*/}"
+    app_file="${app_file%%\?*}"
+    case "$app_file" in
+        *.deb) ;;
+        *) die "$APPS_MANIFEST:$app_line_no: app URL has no .deb filename: $app_url" ;;
+    esac
+    [ -z "${seen_app_files[$app_file]:-}" ] ||
+        die "$APPS_MANIFEST:$app_line_no: duplicate asset filename: $app_file"
+    seen_app_files["$app_file"]=1
+
+    APP_PACKAGES+=("$app_pkg")
+    APP_VERSIONS+=("$app_ver")
+    APP_URLS+=("$app_url")
+    APP_SHAS+=("$app_sha")
+    APP_FILES+=("$app_file")
+    APP_BINARIES+=("$app_bin")
+    APP_DESKTOPS+=("$app_desktop")
+    [ -z "$APPS_SUMMARY" ] || APPS_SUMMARY+=","
+    APPS_SUMMARY+="$app_pkg=$app_ver"
+    APPS_COUNT=$((APPS_COUNT + 1))
+done <"$APPS_MANIFEST"
+[ "$APPS_COUNT" -gt 0 ] || die "CardputerZero apps manifest is empty: $APPS_MANIFEST"
 
 SUDO=()
 if [ "$(id -u)" -ne 0 ]; then
@@ -304,6 +399,52 @@ else
     log "LAUNCHER_KIOSK=no: skipping Keyboard-Guide staging and LaunchWizard first-boot flow"
 fi
 
+# --- Obtain CardputerZero app packages on the build host --------------------
+
+APPS_CACHE_DIR="${LAUNCHER_APPS_CACHE_DIR:-$WORK_DIR/cardputerzero-apps}"
+mkdir -p "$APPS_CACHE_DIR"
+log "CardputerZero apps: $APPS_COUNT packages from $APPS_MANIFEST (sha256 $APPS_MANIFEST_SHA256)"
+for ((app_i = 0; app_i < APPS_COUNT; app_i++)); do
+    app_pkg="${APP_PACKAGES[$app_i]}"
+    app_ver="${APP_VERSIONS[$app_i]}"
+    app_url="${APP_URLS[$app_i]}"
+    app_sha="${APP_SHAS[$app_i]}"
+    app_file="${APP_FILES[$app_i]}"
+    app_deb="$APPS_CACHE_DIR/$app_file"
+
+    if [ -f "$app_deb" ] &&
+        [ "$(sha256sum "$app_deb" | awk '{print $1}')" = "$app_sha" ]; then
+        log "Using cached app package: $app_pkg $app_ver"
+    else
+        require_cmd curl
+        log "Downloading app package: $app_pkg $app_ver ($app_url)"
+        if ! curl -fsSL --retry 5 --retry-all-errors --connect-timeout 15 --max-time 600 \
+            -o "$app_deb.tmp" -L "$app_url"; then
+            rm -f "$app_deb.tmp"
+            die "failed to download app package: $app_pkg ($app_url)"
+        fi
+        actual_sha="$(sha256sum "$app_deb.tmp" | awk '{print $1}')"
+        if [ "$actual_sha" != "$app_sha" ]; then
+            rm -f "$app_deb.tmp"
+            die "app package sha256 mismatch for $app_pkg: expected $app_sha, got $actual_sha"
+        fi
+        mv -f "$app_deb.tmp" "$app_deb"
+    fi
+
+    dpkg-deb --info "$app_deb" >/dev/null 2>&1 ||
+        die "not a valid Debian package: $app_deb"
+    got_pkg="$(dpkg-deb -f "$app_deb" Package)"
+    got_ver="$(dpkg-deb -f "$app_deb" Version)"
+    got_arch="$(dpkg-deb -f "$app_deb" Architecture)"
+    [ "$got_pkg" = "$app_pkg" ] ||
+        die "app package name '$got_pkg' does not match manifest package '$app_pkg'"
+    [ "$got_ver" = "$app_ver" ] ||
+        die "app package version '$got_ver' does not match manifest version '$app_ver' for $app_pkg"
+    [ "$got_arch" = "arm64" ] ||
+        die "unexpected app package architecture '$got_arch' for $app_pkg (expected arm64)"
+    log "App package verified: $app_pkg $app_ver arm64 ($app_file)"
+done
+
 # --- Mount rootfs and the separate home partition ---------------------------
 
 [ "$HOME_PARTITION" != "${ROOTFS_PARTITION:-disk-sdcard.img2}" ] ||
@@ -428,6 +569,22 @@ log "Private staging directory: $STAGE_TMP_GUEST (root-only, removed after insta
 if [ -n "$KBD_GUIDE_DEB" ]; then
     "${SUDO[@]}" install -m 0600 "$KBD_GUIDE_DEB" "$STAGE_TMP_HOST/keyboard-guide.deb"
 fi
+"${SUDO[@]}" install -d -m 0700 "$STAGE_TMP_HOST/apps"
+: >"$TMP_DIR/apps-stage.tsv"
+for ((app_i = 0; app_i < APPS_COUNT; app_i++)); do
+    app_pkg="${APP_PACKAGES[$app_i]}"
+    app_ver="${APP_VERSIONS[$app_i]}"
+    app_sha="${APP_SHAS[$app_i]}"
+    app_file="${APP_FILES[$app_i]}"
+    app_bin="${APP_BINARIES[$app_i]}"
+    app_desktop="${APP_DESKTOPS[$app_i]}"
+    "${SUDO[@]}" install -m 0600 "$APPS_CACHE_DIR/$app_file" \
+        "$STAGE_TMP_HOST/apps/$app_file"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$app_pkg" "$app_ver" "$app_file" "$app_sha" "$app_bin" "$app_desktop" \
+        >>"$TMP_DIR/apps-stage.tsv"
+done
+"${SUDO[@]}" install -m 0600 "$TMP_DIR/apps-stage.tsv" "$STAGE_TMP_HOST/apps.tsv"
 for script in \
     install-in-chroot.sh \
     lightdm-state.sh \
@@ -463,6 +620,10 @@ chroot_run "$MNT" \
     KEYBOARD_GUIDE_VERSION="$KEYBOARD_GUIDE_VERSION" \
     KEYBOARD_GUIDE_SHA256="$KEYBOARD_GUIDE_SHA256" \
     KEYBOARD_GUIDE_DEVICE="$KEYBOARD_GUIDE_DEVICE" \
+    LAUNCHER_APPS_MANIFEST="$STAGE_TMP_GUEST/apps.tsv" \
+    LAUNCHER_APPS_DIR="$STAGE_TMP_GUEST/apps" \
+    LAUNCHER_APPS_COMPAT_PACKAGE="$APPS_COMPAT_PACKAGE" \
+    LAUNCHER_APPS_COMPAT_VERSION="$APPS_COMPAT_VERSION" \
     /bin/bash "$STAGE_TMP_GUEST/install-in-chroot.sh"
 
 # The installer removes its own private work directory and ADB guard; the
@@ -505,6 +666,13 @@ if [ "$LAUNCHER_KIOSK" = yes ]; then
         [ "$(readlink "$cg_link")" = "/usr/lib/systemd/system/cardputerq-console-gui.service" ] ||
         die "installer did not enable cardputerq-console-gui.service"
 fi
+for ((app_i = 0; app_i < APPS_COUNT; app_i++)); do
+    app_pkg="${APP_PACKAGES[$app_i]}"
+    [ -x "$MNT/${APP_BINARIES[$app_i]}" ] ||
+        die "installer did not install executable for $app_pkg: /${APP_BINARIES[$app_i]}"
+    [ -f "$MNT/${APP_DESKTOPS[$app_i]}" ] && [ ! -L "$MNT/${APP_DESKTOPS[$app_i]}" ] ||
+        die "installer did not install desktop entry for $app_pkg: /${APP_DESKTOPS[$app_i]}"
+done
 
 # --- Record provenance ------------------------------------------------------
 
@@ -518,6 +686,7 @@ else
     LAUNCHER_FIRSTBOOT="none"
     RECORDED_KEYBOARD_GUIDE_VERSION="none"
 fi
+APPS_COMPAT="$APPS_COMPAT_PACKAGE=$APPS_COMPAT_VERSION"
 buildinfo_compose "$MNT/etc/buildinfo" \
     "$BUILDINFO_LAUNCHER_HOST_DROP" \
     "LAUNCHER_PACKAGE=$PKG_NAME" \
@@ -530,10 +699,13 @@ buildinfo_compose "$MNT/etc/buildinfo" \
     "LAUNCHER_KIOSK=$LAUNCHER_KIOSK" \
     "LAUNCHER_MASK_LIGHTDM=$LAUNCHER_MASK_LIGHTDM" \
     "LAUNCHER_FIRSTBOOT=$LAUNCHER_FIRSTBOOT" \
-    "LAUNCHER_KEYBOARD_GUIDE_VERSION=$RECORDED_KEYBOARD_GUIDE_VERSION" >"$TMP_DIR/buildinfo"
+    "LAUNCHER_KEYBOARD_GUIDE_VERSION=$RECORDED_KEYBOARD_GUIDE_VERSION" \
+    "LAUNCHER_APPS=$APPS_SUMMARY" \
+    "LAUNCHER_APPS_MANIFEST_SHA256=$APPS_MANIFEST_SHA256" \
+    "LAUNCHER_APPS_COMPAT=$APPS_COMPAT" >"$TMP_DIR/buildinfo"
 "${SUDO[@]}" install -m 0644 "$TMP_DIR/buildinfo" "$MNT/etc/buildinfo"
 
 "${SUDO[@]}" sync
 cleanup 0 || die "failed to unmount home/rootfs after installing APPLaunch"
 trap - EXIT
-log "APPLaunch $PKG_VERSION installed ($LAUNCHER_SOURCE; kiosk=$LAUNCHER_KIOSK mask_lightdm=$LAUNCHER_MASK_LIGHTDM firstboot=$LAUNCHER_FIRSTBOOT keyboard_guide=$RECORDED_KEYBOARD_GUIDE_VERSION)"
+log "APPLaunch $PKG_VERSION installed ($LAUNCHER_SOURCE; kiosk=$LAUNCHER_KIOSK mask_lightdm=$LAUNCHER_MASK_LIGHTDM firstboot=$LAUNCHER_FIRSTBOOT keyboard_guide=$RECORDED_KEYBOARD_GUIDE_VERSION apps=$APPS_COUNT)"

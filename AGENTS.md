@@ -27,6 +27,11 @@ mode it also installs the CardputerQ first-boot flow (pinned Keyboard-Guide
 release deb, `LaunchWizard.service` and first-boot markers, `arduino/arduino`
 factory credentials with normalized aging) so the device boots into
 LaunchWizard (keyboard guide → account/password setup → APPLaunch handoff).
+In both kiosk and desktop mode it also installs the 13 pinned CardputerZero
+application release debs from `stages/27-launcher/apps.tsv`, letting apt add
+their missing runtime dependencies (including `libcamera0.8`/`libcamera-ipa`
+from `trixie-backports`), with a local `raspi-utils` compat provider and the
+app-required `gpio`/`factory-test` groups.
 
 The vendor bootloader (systemd-boot/ABL/U-Boot/firehose/QDL XML), partition
 layout, kernel, stock DTB and stock boot entries are vendor-owned and must
@@ -104,7 +109,9 @@ modified.
   (`build-launcher.sh` cross-compiles the pinned `LAUNCHER_REF` at
   `LAUNCHER_VERSION`; `LAUNCHER_DEB_FILE`/`LAUNCHER_DEB_URL` override) and, in
   kiosk mode, the pinned Keyboard-Guide release deb (`KEYBOARD_GUIDE_*`;
-  downloaded/SHA256-verified or `KEYBOARD_GUIDE_DEB_FILE`). It mounts the
+  downloaded/SHA256-verified or `KEYBOARD_GUIDE_DEB_FILE`). In both modes it
+  also downloads/verifies the pinned app debs from `LAUNCHER_APPS_MANIFEST`
+  (`apps.tsv`; `work/cardputerzero-apps` cache). It mounts the
   rootfs and the home partition (`HOME_PARTITION` = `disk-sdcard.img3`) at
   `/home/arduino`, stages the packages/helpers in a private root-only
   `/tmp/unoq-launcher.XXXXXXXX` directory (existing `/tmp` stays `1777`) and
@@ -118,9 +125,16 @@ modified.
   the Keyboard-Guide deb (kiosk; payload preflight, dpkg diagnostics, binary/
   audio/desktop checks, patches `keyboard-guide.desktop`'s `Exec` with the Q
   `KEYBOARD_GUIDE_KEYBOARD_DEVICE` env for manual re-launch, `applaunch`
-  unchanged), creates
-  `cpq-network`/`cpq-rfkill` and adds the launcher user to
-  `audio/video/input/gpiod`, installs the polkit/udev/rules/drop-ins, repairs
+  unchanged), installs the pinned CardputerZero apps in both modes (empty
+  `cardputerq-raspi-utils-compat` provider; `apt-get update`; installs
+  `libcamera-ipa/trixie-backports`; local app debs with apt; fails on any
+  removed/changed preinstalled package, wrong app version, missing binary or
+  desktop entry, lost `applaunch` hold, `dpkg --audit` or `apt-get check`
+  problems), creates
+  `cpq-network`/`cpq-rfkill` plus the app-required `gpio`/`factory-test`
+  groups and adds the launcher user to
+  `audio/video/input/gpiod/gpio/factory-test`, installs the
+  polkit/udev/rules/drop-ins, repairs
   the per-user `APPLaunch.service` link only on the mounted home partition
   (home root/parent dirs must be owned by the launcher UID/GID and traversable),
   and (kiosk mode only) enables linger, sets `default.target` to
@@ -156,7 +170,7 @@ modified.
   top-level root ownership, groups/rules, LightDM state, kiosk startup,
   LaunchWizard first-boot unit/markers, console-gui unit/link, Q
   LaunchWizard/APPLaunch device env, Keyboard-Guide (incl. Q desktop Exec
-  env), arduino factory
+  env), CardputerZero app packages/compat provider/sudoers/groups, arduino factory
   account, home-partition user link, ADB preservation, LAUNCHER_* buildinfo,
   `/tmp`; needs root),
   `verify-efi.sh` (ESP entries, loader.conf, merged DTB; needs root),
@@ -319,7 +333,11 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
     `KEYBOARD_GUIDE_URL`, `KEYBOARD_GUIDE_SHA256`) and uses the release deb,
     not a source build; `KEYBOARD_GUIDE_DEB_FILE` is a local override that
     must match the same SHA256. Bump all three together after verifying the
-    release asset.
+    release asset. The 13 CardputerZero apps are pinned separately in
+    `stages/27-launcher/apps.tsv` (`package`, `version`, release URL, SHA256,
+    binary and desktop entry); their manifest SHA256 is recorded in
+    `/etc/buildinfo` as `LAUNCHER_APPS_MANIFEST_SHA256`, and stage 27 verifies
+    the SHA256/package metadata on the host and again in the chroot.
 13. Install APPLaunch for UID 1000 without changing Arduino's ADB path.
     Enable `APPLaunch.service` only for the launcher user on the persistent
     home partition (no global `/etc/systemd/user` link); repair only the
@@ -370,11 +388,30 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
     artifacts (`piwiz`, `99-cardputerzero-firstboot.conf`,
     `50-launchwizard-autologin.conf`, `userconfig`) or resize partitions on
     UNO Q; LaunchWizard's Q flow skips Zero's account migration, desktop/
-    LightDM setup and `raspi-config` expansion.
+    LightDM setup and `raspi-config` expansion. In both modes install the 13
+    CardputerZero app release debs from the pinned manifest: build and install
+    the empty `cardputerq-raspi-utils-compat` provider for the Cap-CC1101
+    packages' Raspberry Pi-only `raspi-utils-*` dependencies, run
+    `apt-get update`, install `libcamera-ipa/trixie-backports` (with
+    `--no-upgrade`, pulling `libcamera0.8`) and install the local app debs
+    with apt so `libfmt10`, `libcjson1`, `ffmpeg`, `pulseaudio-utils` and the
+    FactoryTest tools are resolved. The installer must fail if any
+    preinstalled package is removed or changes version (app packages and the
+    compat provider excluded), an app is not `install ok installed` at the
+    pinned version, its binary/desktop entry is missing or mismatched,
+    `applaunch` loses `hold ok installed`, `dpkg --audit` is non-empty or
+    `apt-get check` fails. Never run `apt-get upgrade`; `LAUNCHER_KIOSK=no`
+    still installs the apps, update lock and groups.
 14. Keep the Q permission model narrow. Stage 27 creates system groups
     `cpq-network` and `cpq-rfkill` containing only the launcher user, ensures
     the launcher user is in the upstream `audio`, `video`, `input` and
-    `gpiod` groups (do not add unrelated groups), installs
+    `gpiod` groups, and creates the app-required `gpio` and `factory-test`
+    groups (only the launcher user): `gpio` is required by the `%gpio`
+    sudoers rules shipped by Cap-CC1101-NFC, Cap-CC1101-SubG-Chat and
+    Cap-LoRa-1262-GPS (root for those three binaries only), and
+    `factory-test` is used by FactoryTest's Wi-Fi/power polkit rules (the
+    package postinst creates it but leaves membership to image provisioning).
+    Do not add other unrelated groups. It installs
     `/etc/polkit-1/rules.d/49-cpq-network.rules` (the four NetworkManager
     actions for `cpq-network`) and
     `/etc/udev/rules.d/99-cardputerq-rfkill.rules` (`/dev/rfkill` group
@@ -434,7 +471,8 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
   the image's fixed
   `/etc/kernel/entry-token`, never from `/etc/machine-id`.
 - `27-launcher` builds/fetches the package (and, in kiosk mode, the pinned
-  Keyboard-Guide deb) on the host (never inside the chroot), then mounts the
+  Keyboard-Guide deb; and in both modes the pinned app debs) on the host
+  (never inside the chroot), then mounts the
   rootfs with `lib/chroot.sh`, mounts `HOME_PARTITION` at the launcher user's
   real home, prepares the private `/tmp` staging directory (`staging.sh`; an
   existing `/tmp` stays 1777), runs `install-in-chroot.sh` and the helper
@@ -444,7 +482,9 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
   its own private work directory and ADB guard under `/tmp` and removes them
   (guards are recovered on the next run after an interruption). The host owns
   `LAUNCHER_FIRSTBOOT` (`launchwizard` for kiosk, `none` otherwise) and
-  `LAUNCHER_KEYBOARD_GUIDE_VERSION`; the installer owns the runtime keys.
+  `LAUNCHER_KEYBOARD_GUIDE_VERSION`, plus `LAUNCHER_APPS`,
+  `LAUNCHER_APPS_MANIFEST_SHA256` and `LAUNCHER_APPS_COMPAT`; the installer
+  owns the runtime keys.
   `lightdm-state.sh`, `user-service-link.sh`, `platform-marker.sh` and
   `staging.sh` must stay injectable through `--root` and covered by
   `tests/fixtures.sh`; `files/LaunchWizard.service` is covered as a static
@@ -483,8 +523,8 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
   (stage 27) and the SE0 SPI devcfg
   update (stage 28). It uses
   `ZSTD_LEVEL=12`, caches `cache/` keyed by
-  `hashFiles('config/build.conf')` (the cache also holds
-  `cache/launcher-github-source`), installs `device-tree-compiler`,
+  `hashFiles('config/build.conf', 'stages/27-launcher/apps.tsv')` (the cache
+  also holds `cache/launcher-github-source`), installs `device-tree-compiler`,
   `dosfstools`, the aarch64 cross toolchain, `libfreetype-dev`,
   `libpng-dev`, `unzip`, `pkg-config`, `curl` and `python3-venv` plus a `scons` venv
   (`LAUNCHER_SCONS`), runs `tests/verify-image.sh`,
@@ -493,16 +533,18 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
   asserts stages 25/26/27/28 actually ran (no SKIP/disabled stage), that
   `LAUNCHER_LIGHTDM_STATE` is `masked` for `yes` and `disabled` for `no`,
   that stage 27 logged ownership normalization, the LaunchWizard first-boot
-  flow and `Keyboard-Guide <version> installed`, that `devcfg_a`/`devcfg_b`
-  map to the pinned SPI payload, and that `size-report.txt` contains
-  `LAUNCHER_FIRSTBOOT=launchwizard`, `LAUNCHER_KEYBOARD_GUIDE_VERSION`,
-  LaunchWizard unit ordering/enable link, first-boot markers, Keyboard-Guide
-  version/files, `arduino` shadow aging/`passwd -S`, root-owned `/`, `/etc`,
-  `/usr`, and absent Raspberry Pi OOBE artifacts; and uploads `dist/` as
+  flow, `Keyboard-Guide <version> installed` and `CardputerZero apps installed:
+  <N> packages`, that `devcfg_a`/`devcfg_b` map to the pinned SPI payload, and
+  that `size-report.txt` contains `LAUNCHER_FIRSTBOOT=launchwizard`,
+  `LAUNCHER_KEYBOARD_GUIDE_VERSION`, `LAUNCHER_APPS_COMPAT`, every manifest
+  app row and the compat provider, LaunchWizard unit ordering/enable link,
+  first-boot markers, Keyboard-Guide version/files, `arduino` shadow
+  aging/`passwd -S`, root-owned `/`, `/etc`, `/usr`, and absent Raspberry Pi
+  OOBE artifacts; and uploads `dist/` as
   `unoq-image-mask-<yes|no>` (`compression-level: 0`), plus
   `size-report-mask-<yes|no>` (including launcher, driver, EFI, devcfg,
-  LaunchWizard/Keyboard-Guide/account, LightDM, group/update-lock and `/tmp`
-  inventory) and
+  LaunchWizard/Keyboard-Guide/account, CardputerZero app/compat-provider,
+  LightDM, group/update-lock and `/tmp` inventory) and
   `build-log-mask-<yes|no>`.
 - On Ubuntu 26.04 install `qemu-user-binfmt`; `qemu-user-static` is only a
   virtual package there. The runner's Microsoft apt source is removed because
@@ -604,6 +646,23 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
   together; enabling Q OTA later requires a separate review of the updater
   compatibility/rollback contract (the image does not implement
   `X-APPLaunch-CardputerQ`).
+- The 13 CardputerZero app debs are pinned to specific GitHub release assets
+  in `stages/27-launcher/apps.tsv`; the build does not query GitHub `latest`
+  for them and does not add an app updater. Missing runtime dependencies come
+  from the image's apt repositories (`apt-get update` inside the chroot):
+  `libcamera-ipa`/`libcamera0.8` from `trixie-backports` (installed with
+  `--no-upgrade`) plus `libfmt10`, `libcjson1`, `ffmpeg`, `pulseaudio-utils`
+  and FactoryTest's tools; on 20261109 this is about 97 packages / 168 MiB
+  installed. The Cap-CC1101 packages' Raspberry Pi-only `raspi-utils-*`
+  dependencies are satisfied by the empty `cardputerq-raspi-utils-compat`
+  provider (`0~unoq1`), because their arm64 binaries only use `libgpiod`.
+  The installer fails if any preinstalled package is removed or changes
+  version; never replace that guard with a blanket apt upgrade. The
+  sudo-backed Cap-CC1101-NFC/SubG-Chat and Cap-LoRa-1262-GPS apps require the
+  `gpio` group for their packaged sudoers rules, and FactoryTest's
+  Wi-Fi/power polkit rules use the `factory-test` group; stage 27 adds only
+  the launcher user to both. On-device app behaviour (radio paths, camera
+  stack, FactoryTest probes) still needs hardware acceptance.
 - The launcher's per-user enable link lives on the separate home partition
   (`disk-sdcard.img3`, mounted at `/home/arduino/`). Do not write it to the
   rootfs `/home/arduino` directory: the home partition hides that path at
@@ -656,9 +715,11 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
   `PLATFORM_TEST_OWNER` override used by unprivileged tests (production
   default is 0:0). Stage 27 uses it to keep the shared package on the Q path
   (ADB migration/updater guards) and records `LAUNCHER_PLATFORM=cardputerq`.
-- Q permission model: `cpq-network` and `cpq-rfkill` are dedicated system
-  groups containing only `arduino`; the launcher user is also in upstream
-  `audio`, `video`, `input` and `gpiod`. `/etc/polkit-1/rules.d/49-cpq-network.rules`
+- Q permission model: `cpq-network`, `cpq-rfkill`, `gpio` and `factory-test`
+  are groups containing only `arduino`; the launcher user is also in upstream
+  `audio`, `video`, `input` and `gpiod`. `gpio` exists for the packaged
+  `%gpio` sudoers rules of the three sudo-backed apps; `factory-test` is the
+  FactoryTest polkit group. `/etc/polkit-1/rules.d/49-cpq-network.rules`
   grants only the four NetworkManager actions to `cpq-network`;
   `/etc/udev/rules.d/99-cardputerq-rfkill.rules` sets `/dev/rfkill` to
   `cpq-rfkill` 0660. `verify-launcher.sh` scans `/etc`, `/run` and vendor
@@ -763,7 +824,8 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
 - Stage 27 modifies the home partition (`disk-sdcard.img3`) in place and, in
   kiosk mode, disables/masks LightDM and sets `default.target` in the rootfs;
   it also writes the platform marker, Q groups/rules, audio timeout drop-in
-  and the first-release update lock, and keeps `/tmp` 1777. Never reformat or
+  and the first-release update lock, installs the pinned CardputerZero apps
+  and their apt dependencies/compat provider, and keeps `/tmp` 1777. Never reformat or
   grow the home/rootfs partitions or change their UUIDs; never touch Arduino's
   `adbd.service` enablement or `/adb_keys` content/permissions (preserve them
   across `dpkg -i`); do not enable `LaunchWizard.service` or write Raspberry

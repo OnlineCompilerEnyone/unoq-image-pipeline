@@ -2,7 +2,8 @@
 #
 # Produce a size report for the unpacked rootfs, EFI System Partition and home
 # partition images. Runs on the build host (needs root for the read-only loop
-# mounts) and is intended for CI.
+# mounts) and is intended for CI. The APPLaunch section includes the
+# CardputerZero app manifest SHA, per-app status and the compat provider.
 #
 set -euo pipefail
 
@@ -15,6 +16,11 @@ DIST_DIR="${DIST_DIR:-dist}"
 ROOTFS_PARTITION="${ROOTFS_PARTITION:-disk-sdcard.img2}"
 ESP_PARTITION="${ESP_PARTITION:-disk-sdcard.img1}"
 HOME_PARTITION="${HOME_PARTITION:-disk-sdcard.img3}"
+LAUNCHER_APPS_MANIFEST="${LAUNCHER_APPS_MANIFEST:-stages/27-launcher/apps.tsv}"
+case "$LAUNCHER_APPS_MANIFEST" in
+    /*) APPS_MANIFEST="$LAUNCHER_APPS_MANIFEST" ;;
+    *) APPS_MANIFEST="$(pwd)/$LAUNCHER_APPS_MANIFEST" ;;
+esac
 
 img="$(find "$WORK_DIR/upstream" -type f -name "$ROOTFS_PARTITION" -print -quit 2>/dev/null || true)"
 esp_img="$(find "$WORK_DIR/upstream" -type f -name "$ESP_PARTITION" -print -quit 2>/dev/null || true)"
@@ -212,9 +218,10 @@ report="$DIST_DIR/size-report.txt"
     else
         echo "missing /etc/applaunch/platform"
     fi
-    echo "-- Q groups (audio video input gpiod cpq-network cpq-rfkill)"
+    echo "-- Q groups (audio video input gpiod gpio factory-test cpq-network cpq-rfkill)"
     if [ -f "$MNT/etc/group" ]; then
         awk -F: '$1 == "audio" || $1 == "video" || $1 == "input" || $1 == "gpiod" ||
+                 $1 == "gpio" || $1 == "factory-test" ||
                  $1 == "cpq-network" || $1 == "cpq-rfkill" {
                      printf "%s gid=%s members=%s\n", $1, $3, $4
                  }' "$MNT/etc/group" | sort
@@ -393,6 +400,47 @@ report="$DIST_DIR/size-report.txt"
     KBD_GUIDE_DESKTOP="$MNT/usr/share/APPLaunch/applications/keyboard-guide.desktop"
     printf 'Keyboard-Guide desktop Exec: %s\n' \
         "$(grep -m1 '^Exec=' "$KBD_GUIDE_DESKTOP" 2>/dev/null || echo '?')"
+
+    echo "-- CardputerZero apps"
+    APPS_STATUS_FILE="$MNT/var/lib/dpkg/status"
+    if [ -f "$APPS_MANIFEST" ]; then
+        printf 'apps manifest: %s sha256=%s\n' "$LAUNCHER_APPS_MANIFEST" \
+            "$(sha256sum "$APPS_MANIFEST" | awk '{print $1}')"
+        while IFS=$'\t' read -r app_pkg app_ver app_url app_sha app_bin app_desktop app_extra ||
+            [ -n "${app_pkg:-}" ]; do
+            case "$app_pkg" in
+                '' | \#*) continue ;;
+            esac
+            app_stanza=""
+            if [ -f "$APPS_STATUS_FILE" ]; then
+                app_stanza="$(awk -v p="$app_pkg" '
+                    BEGIN { RS = "" }
+                    index($0, "Package: " p "\n") == 1 { print; exit }
+                ' "$APPS_STATUS_FILE" 2>/dev/null || true)"
+            fi
+            app_inst_ver="$(printf '%s\n' "$app_stanza" | awk '$1 == "Version:" { print $2; exit }')"
+            app_inst_status="$(printf '%s\n' "$app_stanza" | awk '/^Status: / { sub(/^Status: /, ""); print; exit }')"
+            app_bin_state=missing
+            if [ -x "$MNT/$app_bin" ]; then app_bin_state=present; fi
+            app_desktop_state=missing
+            if [ -f "$MNT/$app_desktop" ] && [ ! -L "$MNT/$app_desktop" ]; then
+                app_desktop_state=present
+            fi
+            printf 'app: %s version=%s status=%s binary=%s desktop=%s\n' \
+                "$app_pkg" "${app_inst_ver:-missing}" "${app_inst_status:-missing}" \
+                "$app_bin_state" "$app_desktop_state"
+        done <"$APPS_MANIFEST"
+    else
+        echo "apps manifest: missing ($APPS_MANIFEST)"
+    fi
+    if [ -f "$APPS_STATUS_FILE" ]; then
+        compat_stanza="$(awk 'BEGIN { RS = "" } index($0, "Package: cardputerq-raspi-utils-compat\n") == 1 { print; exit }' "$APPS_STATUS_FILE" 2>/dev/null || true)"
+        compat_ver="$(printf '%s\n' "$compat_stanza" | awk '$1 == "Version:" { print $2; exit }')"
+        compat_status="$(printf '%s\n' "$compat_stanza" | awk '/^Status: / { sub(/^Status: /, ""); print; exit }')"
+        compat_provides="$(printf '%s\n' "$compat_stanza" | awk '/^Provides: / { sub(/^Provides: /, ""); print; exit }')"
+        printf 'app compat provider: cardputerq-raspi-utils-compat version=%s status=%s provides=%s\n' \
+            "${compat_ver:-missing}" "${compat_status:-missing}" "${compat_provides:-missing}"
+    fi
 
     echo "-- Q factory account"
     if [ -f "$MNT/etc/passwd" ]; then

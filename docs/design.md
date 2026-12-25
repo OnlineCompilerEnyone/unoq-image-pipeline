@@ -30,6 +30,11 @@ flow: the pinned Keyboard-Guide release deb, `LaunchWizard.service` with
 `run-oobe`/`run-keyboard-guide` markers, and the `arduino/arduino` factory
 credentials with normalized aging, so first boot runs the keyboard guide, then
 LaunchWizard's account/password setup, then hands off to APPLaunch.
+Stage 27 also installs the 13 pinned CardputerZero application release debs
+(Recorder, Compass, Camera, FactoryTest, Files, Music, IR-Chat, Piano,
+IR-Remote, Cap CC1101 SubG-Chat/NFC, Cap LoRa-1262/GPS) that pi-gen installs
+and the upstream image lacks, letting apt supply their missing runtime
+dependencies from the image repositories.
 Stage `28-devcfg` installs Arduino's `devcfg_SPI.mbn` into the upstream
 `flash/` set and maps `devcfg_a`/`devcfg_b` to it in `rawprogram*.xml`, so
 the flasher programs the SPI devcfg required by the CardputerQ M5IO-HUB.
@@ -103,7 +108,9 @@ the flasher programs the SPI devcfg required by the CardputerQ M5IO-HUB.
    `LAUNCHER_PLATFORM`, `LAUNCHER_LIGHTDM_STATE`,
    `LAUNCHER_LIGHTDM_PREMASKED`, `LAUNCHER_FIRSTBOOT`,
    `LAUNCHER_KEYBOARD_GUIDE_VERSION` and the ADB preservation keys
-   (`LAUNCHER_ADBD_*`, `LAUNCHER_ADB_KEYS_*`). Keys owned by a stage are
+   (`LAUNCHER_ADBD_*`, `LAUNCHER_ADB_KEYS_*`) plus `LAUNCHER_APPS`
+   (`pkg=version,...`), `LAUNCHER_APPS_MANIFEST_SHA256` and
+   `LAUNCHER_APPS_COMPAT`. Keys owned by a stage are
    replaced, never duplicated; the verifiers reject duplicate keys. Stage 28
    records the devcfg pin and flash path in `work/devcfg.env`; the artifact's
    flash payload and the mapping are verified by `tests/verify-devcfg.sh`,
@@ -126,6 +133,11 @@ the flasher programs the SPI devcfg required by the CardputerQ M5IO-HUB.
    (`KEYBOARD_GUIDE_VERSION`/`KEYBOARD_GUIDE_URL`/`KEYBOARD_GUIDE_SHA256`);
    every acquisition path (URL or `KEYBOARD_GUIDE_DEB_FILE`) verifies the
    SHA256 and the package name/`arm64`/version.
+   The CardputerZero apps are pinned in `stages/27-launcher/apps.tsv`
+   (`package`, `version`, release `url`, `sha256`, installed binary and desktop
+   entry per app); stage 27 verifies the SHA256 and package metadata on the
+   host and again inside the chroot, and the manifest SHA256 is recorded as
+   `LAUNCHER_APPS_MANIFEST_SHA256`.
 6. **Driver modules match the image kernel.** Stage 25 builds inside the
    arm64 chroot against `linux-headers-<kver>` from the image's apt repo,
    always includes the boot kernel from `info.json`, runs `depmod`, and fails
@@ -287,27 +299,33 @@ downloads), or uses `LAUNCHER_DEB_FILE` / `LAUNCHER_DEB_URL`+`SHA256`. It then
 obtains the pinned Keyboard-Guide release deb in kiosk mode
 (`KEYBOARD_GUIDE_URL`+`KEYBOARD_GUIDE_SHA256` cached under
 `work/keyboard-guide-deb/`, or `KEYBOARD_GUIDE_DEB_FILE`, always SHA256- and
-metadata-validated). It then
+metadata-validated). In both kiosk and desktop mode it also reads
+`LAUNCHER_APPS_MANIFEST`, downloads/validates the pinned app debs into
+`work/cardputerzero-apps` (or `LAUNCHER_APPS_CACHE_DIR`) and stages them with
+a generated manifest. It then
 mounts the rootfs with `lib/chroot.sh`, mounts `HOME_PARTITION` at the
 launcher user's `/home/arduino` mountpoint, validates the image `/tmp`
 (1777, never chmod'ed) and creates a private root-only staging directory
 under it, copies the package, installer, injectable helpers (`lightdm-state.sh`,
 `user-service-link.sh`, `platform-marker.sh`, `staging.sh`), `lib/rootpath.sh`,
-`lib/buildinfo.sh` and the managed rule/drop-in/unit files (including
-`keyboard-guide.deb` in kiosk mode), and runs
+`lib/buildinfo.sh`, the app debs plus generated `apps.tsv` and the managed
+rule/drop-in/unit files (including `keyboard-guide.deb` in kiosk mode), and runs
 `install-in-chroot.sh` inside the chroot. The installer writes
 top-level ownership normalization (`chown 0:0 / /etc /usr`), then
 `/etc/applaunch/platform` (and runs its verifier) and the `gpiod` tmpfiles
 override before `dpkg -i`,
 guards `/adb_keys`/`adbd` and removes `cardputer-adb-hotplug` residues,
-applies the update lock, installs Keyboard-Guide (kiosk), applies
-groups/rules/audio timeout, per-user link repair and kiosk/LightDM state,
+applies the update lock, installs Keyboard-Guide (kiosk) and CardputerZero
+apps, applies groups/rules/audio timeout, per-user link repair and
+kiosk/LightDM state,
 and in kiosk mode configures the arduino factory credentials, LaunchWizard
 unit/enable link/markers, and writes its `/etc/buildinfo` keys. The host script
 then removes the staging directory, checks that no private work directory or
 ADB guard leaked and that the platform marker/keyboard-guide/LaunchWizard
-artifacts exist, rewrites only its own `LAUNCHER_*` keys (including
-`LAUNCHER_FIRSTBOOT` and `LAUNCHER_KEYBOARD_GUIDE_VERSION`), and records the
+artifacts exist, checks the app binaries/desktop entries, rewrites only its
+own `LAUNCHER_*` keys (including `LAUNCHER_FIRSTBOOT`,
+`LAUNCHER_KEYBOARD_GUIDE_VERSION`, `LAUNCHER_APPS`,
+`LAUNCHER_APPS_MANIFEST_SHA256` and `LAUNCHER_APPS_COMPAT`), and records the
 launcher provenance. The
 EXIT trap unmounts the home image first and then calls `chroot_teardown`. It
 leaves no new state file; `LAUNCHER_ENABLE=no` skips it. It is rerunnable with
@@ -839,6 +857,49 @@ installed`. The existing kiosk state (linger, LightDM disable/mask,
 link) is kept: LaunchWizard starts after `user@1000`, stops APPLaunch before
 drawing, and hands off by re-enabling/starting APPLaunch.
 
+**CardputerZero applications (both kiosk and desktop).** The upstream
+20261109 image ships none of the CardputerZero apps that
+`pi-gen/stage2/05-cardputerzero/03-run.sh` installs; Keyboard-Guide is already
+handled above, so stage 27 installs the other 13 from
+`stages/27-launcher/apps.tsv`. `LAUNCHER_APPS_MANIFEST` selects the manifest
+(absolute or repo-relative); each tab-separated row pins `package`, `version`,
+release `url`, `sha256`, the installed executable path and desktop-entry path.
+The host downloads missing/changed debs into `work/cardputerzero-apps`
+(`LAUNCHER_APPS_CACHE_DIR` overrides; cached files are reused only on an exact
+SHA256 match) and validates the archive, `Package`, `Version` and
+`Architecture: arm64` before staging. The chroot re-validates the staged
+manifest and debs, refuses any payload member owned by `applaunch` or
+Keyboard-Guide, snapshots the installed package versions, and installs:
+
+1. an empty local compat provider `cardputerq-raspi-utils-compat`
+   (`0~unoq1`, `Architecture: all`, `Provides: raspi-utils-dt,
+   raspi-utils-core`) because the two Cap-CC1101 packages declare Raspberry
+   Pi-only `raspi-utils-*` dependencies while their arm64 binaries only use
+   `libgpiod`;
+2. `apt-get update` and `libcamera-ipa/trixie-backports` with
+   `--no-install-recommends --no-upgrade`, pulling the matching
+   `libcamera0.8` that Camera and FactoryTest link (the image otherwise has
+   only `libcamera0.4`-era packages and no IPA; the suite-qualified package
+   avoids unrelated upgrades);
+3. all local app debs in one `apt-get install --no-install-recommends`
+   transaction (with `APT::Sandbox::User=root` because the staging directory
+   is root-only), letting apt add `libfmt10`, `libcjson1`, `ffmpeg`,
+   `pulseaudio-utils`, `libiperf0`, `liblirc0t64`, `libserialport0`,
+   `libsctp1`, `sysbench`, `stress-ng` and `fio`. On 20261109 this is about
+   97 new packages and 168 MiB installed, with no preinstalled package
+   upgraded.
+
+Afterwards the installer compares the pre/post snapshots and fails if any
+preinstalled package was removed or changed version (the manifest app
+packages and compat provider are exempt), or if any app is not
+`install ok installed` at the pinned version, its binary is not executable,
+its desktop entry is missing or its `Exec=` does not reference the binary,
+`applaunch` is no longer `hold ok installed`, `dpkg --audit` is non-empty or
+`apt-get check` fails. It logs `CardputerZero apps installed: <N> packages`;
+the host records the app summary, manifest SHA256 and compat pin in
+`/etc/buildinfo`. The build does not run an app updater and does not download
+latest releases at build time; all app versions are fixed by the manifest.
+
 **Q permissions and update lock.** After package installation the stage:
 
 - holds `applaunch` for the first release with `apt-mark hold applaunch`
@@ -849,8 +910,13 @@ drawing, and hands off by re-enabling/starting APPLaunch.
   security updates are not masked;
 - creates system groups `cpq-network` and `cpq-rfkill` (refusing unexpected
   members) and adds only `arduino` to them; ensures `arduino` is in the
-  upstream `audio`, `video`, `input` and `gpiod` groups without adding
-  unrelated groups;
+  upstream `audio`, `video`, `input` and `gpiod` groups, and in the
+  app-required `gpio` and `factory-test` groups. `gpio` is required by the
+  `%gpio` sudoers rules shipped by Cap-CC1101-NFC, Cap-CC1101-SubG-Chat and
+  Cap-LoRa-1262-GPS (root for those three binaries only); `factory-test` is
+  created by FactoryTest's postinst and used by its Wi-Fi/power polkit rules
+  (its membership is left to image provisioning). Both groups contain only
+  `arduino`; no broad sudo or polkit grant is added;
 - installs `/etc/polkit-1/rules.d/49-cpq-network.rules` (four NetworkManager
   actions for `cpq-network`) and
   `/etc/udev/rules.d/99-cardputerq-rfkill.rules` (`/dev/rfkill` group
@@ -997,14 +1063,18 @@ the installer owns `LAUNCHER_PLATFORM`, `LAUNCHER_LIGHTDM_STATE`,
 `LAUNCHER_COMMIT`, `LAUNCHER_USER`, `LAUNCHER_KIOSK` and
 `LAUNCHER_MASK_LIGHTDM`, `LAUNCHER_FIRSTBOOT` (`launchwizard` for kiosk,
 `none` otherwise) and `LAUNCHER_KEYBOARD_GUIDE_VERSION`
-(`KEYBOARD_GUIDE_VERSION` for kiosk, `none` otherwise). The old
+(`KEYBOARD_GUIDE_VERSION` for kiosk, `none` otherwise), plus
+`LAUNCHER_APPS` (`pkg=version,...`), `LAUNCHER_APPS_MANIFEST_SHA256` and
+`LAUNCHER_APPS_COMPAT`. The old
 `awk '!/^LAUNCHER_ADB_/'` bug that left
 `LAUNCHER_ADBD_*` duplicates on rerun is fixed, and `verify-launcher.sh` /
 `verify-driver.sh` reject duplicate keys. After the chroot run the host
 script removes the staging directory and fails if the installer left its
 private work directory, ADB guard, or a missing/invalid platform marker; in
 kiosk mode it also verifies the LaunchWizard unit/enable link/markers and the
-Keyboard-Guide binary before unmounting. The
+Keyboard-Guide binary, and in both modes it verifies every manifest app
+binary is executable and its desktop entry is a regular file before
+unmounting. The
 home mount is unmounted before `chroot_teardown`; cleanup checks that no
 home/rootfs/bind mount survived and fails the stage if one leaked, and failed
 mounts/packages trigger the EXIT cleanup. The home partition is never
@@ -1051,10 +1121,12 @@ virt-customize -a work/upstream/*/disk-sdcard.img2 --copy-in ./file:/opt/
   `30-clean`; stage 30
   removes `/tmp` contents without changing the directory mode, does not clean
   the home partition and does not change its UUID. The host-side launcher
-  source/build state
-  lives in `work/launcher-src`, and its SDK/third-party download cache lives in
-  `cache/launcher-github-source` (both ignored by git; `--clean` keeps
-  `cache/`).
+  source/build state lives in `work/launcher-src`, its SDK/third-party
+  download cache lives in `cache/launcher-github-source`, and the pinned app
+  debs are cached in `work/cardputerzero-apps` (all ignored by git; `--clean`
+  keeps `cache/`). The installed apps and apt-installed runtime dependencies
+  stay in the rootfs; the compat provider remains in dpkg status and the app
+  groups remain in `/etc/group`.
 - `28-devcfg` runs after `27-launcher` and before `30-clean`; it changes only
   the extracted upstream `flash/` directory (adds `devcfg_SPI.mbn` and
   rewrites the two devcfg `filename` attributes in `rawprogram*.xml`) plus
@@ -1115,7 +1187,9 @@ DT overlays, udev rules, key userspace files and `/etc/buildinfo` lines, plus
 an `## APPLaunch launcher` section (launcher buildinfo/files, platform
 marker, Q groups, update lock, LightDM/default-target links, top-level `/`,
 `/etc`, `/usr` ownership, LaunchWizard unit ordering/enable link/markers,
-Keyboard-Guide version/files, `arduino` shadow aging plus `passwd -R -S`/
+Keyboard-Guide version/files, CardputerZero app manifest SHA, per-app
+version/status/binary/desktop presence, the compat provider, `arduino` shadow
+aging plus `passwd -R -S`/
 `chage -R -l`, buildinfo `LAUNCHER_FIRSTBOOT`/`LAUNCHER_KEYBOARD_GUIDE_VERSION`,
 Raspberry Pi OOBE artifact absence, `/tmp` mode and the home partition link),
 and an
@@ -1143,7 +1217,9 @@ root) and checks:
   group/other writable (top-level ownership normalization; fixes
   systemd-tmpfiles/`urm.service`);
 - Q permissions: `cpq-network`/`cpq-rfkill` exist and contain only the
-  launcher user; `arduino` is in `audio`/`video`/`input`/`gpiod`; the polkit
+  launcher user; `gpio`/`factory-test` exist and contain only the launcher
+  user; `arduino` is in `audio`/`video`/`input`/`gpiod`/`gpio`/`factory-test`;
+  the polkit
   rule has the four NetworkManager actions for `cpq-network`, the rfkill rule
   sets `/dev/rfkill` to `cpq-rfkill` 0660, and `/etc`, `/run` and vendor
   `/usr/lib/udev/rules.d` are scanned: earlier rfkill rules are reported as
@@ -1192,6 +1268,13 @@ root) and checks:
   and no inactive/expiry; `passwd -R "$MNT" -S arduino` reports `P`;
   `chage -R "$MNT" -l arduino` does not report "must be changed" and shows a
   last-change date. kiosk=no skips these checks;
+- both modes: the manifest is present and its SHA256 matches
+  `LAUNCHER_APPS_MANIFEST_SHA256`; every manifest package is an arm64
+  `install ok installed` stanza at the pinned version, its binary is
+  executable, its desktop entry is a regular file whose `Exec=` references the
+  binary; `LAUNCHER_APPS` lists every `pkg=version` in manifest order; the
+  compat provider is installed at `0~unoq1` with both `Provides`; the three
+  app sudoers files are root:root 0440 with `%gpio` rules;
 - Raspberry Pi OOBE artifacts (`piwiz` autostart, `99-cardputerzero-firstboot.conf`/
   `50-launchwizard-autologin.conf`, `userconfig`, `userconf-pi`, runtime
   `var/lib/applaunch/run-oobe`) are absent;
@@ -1239,17 +1322,21 @@ verifier `--allow-disabled`/`VERIFY_ALLOW_DISABLED` contracts. It also checks
 the `files/LaunchWizard.service` content/permissions (Q ordering, no
 Plymouth/LightDM) and the config invariants (kiosk `arduino` account,
 `LAUNCHER_DEFAULT_PASSWORD=arduino`, Keyboard-Guide URL/version/SHA256
-consistency).
+consistency, and the `apps.tsv` manifest: 13 rows, six tab-separated columns,
+`https://...deb` URLs, SHA256 values and package-relative binary/desktop
+paths).
 `.github/workflows/full-build.yml` runs a `LAUNCHER_MASK_LIGHTDM`
 `yes`/`no` matrix, asserts stages 25/26/27/28 actually executed (no SKIP or
 disabled stage), that `LAUNCHER_LIGHTDM_STATE` is `masked`/`disabled` as
 requested, that stage 27 logged ownership normalization, LaunchWizard
-first-boot credentials/flow and `Keyboard-Guide <version> installed`, that the
-flash mapping points `devcfg_a`/`devcfg_b` at the pinned SPI payload, and that
-`size-report.txt` carries the buildinfo first-boot keys, LaunchWizard
-ordering/enable link/markers, Keyboard-Guide version/files, `arduino` shadow
-aging/`passwd -S`, root-owned top-level dirs and absent Pi OOBE artifacts; it
-runs `tests/verify-devcfg.sh` and uploads
+first-boot credentials/flow, `Keyboard-Guide <version> installed` and
+`CardputerZero apps installed: <N> packages`, that the flash mapping points
+`devcfg_a`/`devcfg_b` at the pinned SPI payload, and that `size-report.txt`
+carries the buildinfo first-boot/app keys, LaunchWizard
+ordering/enable link/markers, Keyboard-Guide version/files, every manifest
+app row and the compat provider, `arduino` shadow aging/`passwd -S`,
+root-owned top-level dirs and absent Pi OOBE artifacts; it runs
+`tests/verify-devcfg.sh` and uploads
 `unoq-image-mask-<yes|no>`, `size-report-mask-<yes|no>` and
 `build-log-mask-<yes|no>` artifacts.
 
@@ -1293,11 +1380,15 @@ cpzcat and LVGL apps render correctly without color separation,
 keyboard/backlight, audio and battery on the CardputerQ panel, that the Q
 groups and polkit/rfkill/audio rules work without an interactive login, that
 `applaunch` is held and the self-updater masked, that `/`, `/etc`, `/usr` are
-root:root and `/tmp` is 1777, and that Arduino's ADB path and `/adb_keys`
+root:root and `/tmp` is 1777, that the 13 installed CardputerZero apps appear
+in APPLaunch and launch (Camera/FactoryTest with the libcamera0.8 stack, the
+sudo-backed Cap-CC1101-NFC/SubG-Chat/Cap-LoRa-1262-GPS via the gpio group, and
+the audio apps with pulseaudio-utils), and that Arduino's ADB path and `/adb_keys`
 still work (the image does not change `adbd`). Before that, confirm on the
 built image that `LAUNCHER_LIGHTDM_STATE` is `masked` or `disabled` as
 requested, `LAUNCHER_FIRSTBOOT=launchwizard`,
-`LAUNCHER_KEYBOARD_GUIDE_VERSION` is the pinned version, and
+`LAUNCHER_KEYBOARD_GUIDE_VERSION` is the pinned version,
+`LAUNCHER_APPS` lists the 13 packages, and
 `/etc/applaunch/platform` is present with the expected ownership/mode.
 
 ## Future work

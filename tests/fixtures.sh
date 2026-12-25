@@ -1078,6 +1078,9 @@ LAUNCHER_KIOSK=yes
 LAUNCHER_MASK_LIGHTDM=yes
 LAUNCHER_FIRSTBOOT=old-firstboot
 LAUNCHER_KEYBOARD_GUIDE_VERSION=old-keyboard-guide
+LAUNCHER_APPS=old-apps
+LAUNCHER_APPS_MANIFEST_SHA256=old-manifest-sha
+LAUNCHER_APPS_COMPAT=old-compat
 EOF
 # Simulate stage 25 rerun: replace only CPQ driver keys, preserve CPQ_EFI_*.
 buildinfo_compose "$B" "$BUILDINFO_CPQ_DRIVER_DROP" \
@@ -1144,13 +1147,20 @@ buildinfo_compose "$B" "$BUILDINFO_LAUNCHER_HOST_DROP" \
     "LAUNCHER_KIOSK=yes" \
     "LAUNCHER_MASK_LIGHTDM=no" \
     "LAUNCHER_FIRSTBOOT=launchwizard" \
-    "LAUNCHER_KEYBOARD_GUIDE_VERSION=1.0.1" >"$B.tmp"
+    "LAUNCHER_KEYBOARD_GUIDE_VERSION=1.0.1" \
+    "LAUNCHER_APPS=camera=1.0.4-m5stack1" \
+    "LAUNCHER_APPS_MANIFEST_SHA256=new-manifest-sha" \
+    "LAUNCHER_APPS_COMPAT=cardputerq-raspi-utils-compat=0~unoq1" >"$B.tmp"
 mv -f "$B.tmp" "$B"
 assert_eq "host rerun: mask key updated" "no" "$(buildinfo_value "$B" LAUNCHER_MASK_LIGHTDM)"
 assert_eq "host rerun: firstboot key updated once" "1" "$(grep -c '^LAUNCHER_FIRSTBOOT=' "$B")"
 assert_eq "host rerun: firstboot updated" "launchwizard" "$(buildinfo_value "$B" LAUNCHER_FIRSTBOOT)"
 assert_eq "host rerun: keyboard-guide key updated once" "1" "$(grep -c '^LAUNCHER_KEYBOARD_GUIDE_VERSION=' "$B")"
 assert_eq "host rerun: keyboard-guide updated" "1.0.1" "$(buildinfo_value "$B" LAUNCHER_KEYBOARD_GUIDE_VERSION)"
+assert_eq "host rerun: apps updated once" "1" "$(grep -c '^LAUNCHER_APPS=' "$B")"
+assert_eq "host rerun: apps updated" "camera=1.0.4-m5stack1" "$(buildinfo_value "$B" LAUNCHER_APPS)"
+assert_eq "host rerun: apps manifest sha updated" "new-manifest-sha" "$(buildinfo_value "$B" LAUNCHER_APPS_MANIFEST_SHA256)"
+assert_eq "host rerun: apps compat updated" "cardputerq-raspi-utils-compat=0~unoq1" "$(buildinfo_value "$B" LAUNCHER_APPS_COMPAT)"
 assert_eq "host rerun: runtime LightDM state preserved" "masked" "$(buildinfo_value "$B" LAUNCHER_LIGHTDM_STATE)"
 assert_eq "host rerun: ADB state preserved" "enabled" "$(buildinfo_value "$B" LAUNCHER_ADBD_BEFORE)"
 assert_eq "host rerun: CPQ keys preserved" "new-commit" "$(buildinfo_value "$B" CPQ_COMMIT)"
@@ -1410,6 +1420,47 @@ run "$SB/tests/verify-driver.sh" --allow-disabled /no/such/image
 assert_rc "verify-driver: --allow-disabled accepts positional image" 0
 run "$SB/tests/verify-launcher.sh" --allow-disabled --require-q-capabilities
 assert_rc "verify-launcher: --require-q-capabilities option parses" 0
+
+# ===========================================================================
+# CardputerZero app manifest (pinned release inputs)
+# ===========================================================================
+
+echo "== apps manifest"
+APPS_MANIFEST="$REPO_ROOT/stages/27-launcher/apps.tsv"
+assert_present "apps manifest exists" "$APPS_MANIFEST"
+if [ -f "$APPS_MANIFEST" ]; then
+    app_rows=0
+    while IFS=$'\t' read -r app_pkg app_ver app_url app_sha app_bin app_desktop app_extra ||
+        [ -n "${app_pkg:-}" ]; do
+        case "$app_pkg" in
+            '' | \#*) continue ;;
+        esac
+        app_rows=$((app_rows + 1))
+        assert_eq "apps manifest row $app_rows: six columns" "" "${app_extra:-}"
+        assert_ne "apps manifest row $app_rows: package set" "" "$app_pkg"
+        assert_ne "apps manifest row $app_rows: version set" "" "$app_ver"
+        case "$app_url" in
+            https://*.deb) pass "apps manifest row $app_rows: https deb URL" ;;
+            *) fail "apps manifest row $app_rows: bad URL: $app_url" ;;
+        esac
+        if [[ "$app_sha" =~ ^[0-9a-f]{64}$ ]]; then
+            pass "apps manifest row $app_rows: sha256"
+        else
+            fail "apps manifest row $app_rows: bad sha256: $app_sha"
+        fi
+        if [ -n "$app_bin" ] && [ "${app_bin#/}" = "$app_bin" ]; then
+            pass "apps manifest row $app_rows: binary path"
+        else
+            fail "apps manifest row $app_rows: bad binary path: $app_bin"
+        fi
+        if [ -n "$app_desktop" ] && [ "${app_desktop#/}" = "$app_desktop" ]; then
+            pass "apps manifest row $app_rows: desktop path"
+        else
+            fail "apps manifest row $app_rows: bad desktop path: $app_desktop"
+        fi
+    done <"$APPS_MANIFEST"
+    assert_eq "apps manifest row count" "13" "$app_rows"
+fi
 
 # --- summary ----------------------------------------------------------------
 

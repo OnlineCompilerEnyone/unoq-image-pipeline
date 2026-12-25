@@ -33,6 +33,12 @@
 #   KEYBOARD_GUIDE_SHA256  expected sha256 of the staged package
 #   KEYBOARD_GUIDE_DEVICE  Q TCA8418 by-path passed to Keyboard-Guide via
 #                          KEYBOARD_GUIDE_KEYBOARD_DEVICE (LaunchWizard + desktop)
+#   LAUNCHER_APPS_MANIFEST staged TSV of pinned CardputerZero app debs
+#                          (package/version/file/sha256/binary/desktop)
+#   LAUNCHER_APPS_DIR      directory containing the staged app .deb files
+#   LAUNCHER_APPS_COMPAT_PACKAGE / LAUNCHER_APPS_COMPAT_VERSION
+#                          local compatibility provider for RPi-only
+#                          raspi-utils-* dependencies of Cap-CC1101 apps
 #
 set -euo pipefail
 
@@ -56,6 +62,10 @@ KEYBOARD_GUIDE_VERSION="${KEYBOARD_GUIDE_VERSION:-}"
 KEYBOARD_GUIDE_SHA256="${KEYBOARD_GUIDE_SHA256:-}"
 KEYBOARD_GUIDE_DEVICE="${KEYBOARD_GUIDE_DEVICE:-}"
 KEYBOARD_GUIDE_PKG_NAME="m5cardputerzero-keyboard-guide"
+LAUNCHER_APPS_MANIFEST="${LAUNCHER_APPS_MANIFEST:-}"
+LAUNCHER_APPS_DIR="${LAUNCHER_APPS_DIR:-}"
+LAUNCHER_APPS_COMPAT_PACKAGE="${LAUNCHER_APPS_COMPAT_PACKAGE:-cardputerq-raspi-utils-compat}"
+LAUNCHER_APPS_COMPAT_VERSION="${LAUNCHER_APPS_COMPAT_VERSION:-0~unoq1}"
 SERVICE_FILE="/usr/lib/systemd/user/APPLaunch.service"
 LW_STATE_DIR="/var/lib/LaunchWizard"
 LW_UNIT="/usr/lib/systemd/system/LaunchWizard.service"
@@ -93,6 +103,10 @@ if [ "$LAUNCHER_KIOSK" = yes ]; then
 fi
 [ -n "$LAUNCHER_HELPERS_DIR" ] && [ -d "$LAUNCHER_HELPERS_DIR" ] ||
     fail "LAUNCHER_HELPERS_DIR not found: ${LAUNCHER_HELPERS_DIR:-empty}"
+[ -n "$LAUNCHER_APPS_MANIFEST" ] && [ -f "$LAUNCHER_APPS_MANIFEST" ] ||
+    fail "CardputerZero apps manifest not staged: ${LAUNCHER_APPS_MANIFEST:-empty}"
+[ -n "$LAUNCHER_APPS_DIR" ] && [ -d "$LAUNCHER_APPS_DIR" ] ||
+    fail "CardputerZero apps directory not staged: ${LAUNCHER_APPS_DIR:-empty}"
 HELPERS="$LAUNCHER_HELPERS_DIR"
 for rel in \
     buildinfo.sh \
@@ -115,9 +129,9 @@ source "$HELPERS/buildinfo.sh"
 # shellcheck source=/dev/null
 source "$HELPERS/rootpath.sh"
 
-for cmd in getent groupadd usermod id install dpkg dpkg-deb dpkg-query apt-mark \
-    systemctl sha256sum stat readlink find awk sed grep tr cut cp rm mv mktemp \
-    chown chmod chpasswd chage passwd chvt python3; do
+for cmd in getent groupadd usermod id install dpkg dpkg-deb dpkg-query apt-get apt-mark \
+    systemctl sha256sum stat readlink find awk sed grep sort tr cut cp rm mv mktemp \
+    chown chmod chpasswd chage passwd chvt python3 comm join; do
     command -v "$cmd" >/dev/null 2>&1 || fail "required command not found: $cmd"
 done
 
@@ -583,6 +597,210 @@ else
     say "LAUNCHER_KIOSK=no: skipping Keyboard-Guide installation"
 fi
 
+# --- CardputerZero applications --------------------------------------------
+
+# The manifest is generated on the host from stages/27-launcher/apps.tsv after
+# verifying every pinned SHA256. Re-validate inside the chroot, preflight the
+# payload against applaunch/Keyboard-Guide files, then let apt resolve the
+# runtime dependencies (libcamera0.8 from trixie-backports, libfmt10,
+# libcjson1, ffmpeg, FactoryTest tools, ...) while installing the local debs.
+APP_PACKAGES=()
+APP_VERSIONS=()
+APP_FILES=()
+APP_SHAS=()
+APP_BINARIES=()
+APP_DESKTOPS=()
+APP_COUNT=0
+app_line_no=0
+while IFS=$'\t' read -r app_pkg app_ver app_file app_sha app_bin app_desktop app_extra ||
+    [ -n "${app_pkg:-}" ]; do
+    app_line_no=$((app_line_no + 1))
+    [ -n "$app_pkg" ] || continue
+    [ -z "${app_extra:-}" ] ||
+        fail "apps manifest:$app_line_no: expected 6 tab-separated columns"
+    [ -n "$app_ver" ] && [ -n "$app_file" ] && [ -n "$app_sha" ] &&
+        [ -n "$app_bin" ] && [ -n "$app_desktop" ] ||
+        fail "apps manifest:$app_line_no: incomplete manifest row"
+    case "$app_pkg" in
+        applaunch | "$KEYBOARD_GUIDE_PKG_NAME" | "$LAUNCHER_APPS_COMPAT_PACKAGE")
+            fail "apps manifest:$app_line_no: reserved package name: $app_pkg"
+            ;;
+    esac
+    case "$app_file" in
+        '' | */* | *..*) fail "apps manifest:$app_line_no: invalid app filename: $app_file" ;;
+    esac
+    [[ "$app_sha" =~ ^[0-9a-fA-F]{64}$ ]] ||
+        fail "apps manifest:$app_line_no: malformed SHA256 for $app_pkg"
+    app_sha="$(printf '%s' "$app_sha" | tr '[:upper:]' '[:lower:]')"
+    [[ "$app_bin" =~ ^[A-Za-z0-9._+@/-]+$ ]] && [ "${app_bin#/}" = "$app_bin" ] &&
+        [[ "$app_bin" != *..* ]] ||
+        fail "apps manifest:$app_line_no: invalid binary path: $app_bin"
+    [[ "$app_desktop" =~ ^[A-Za-z0-9._+@/-]+$ ]] && [ "${app_desktop#/}" = "$app_desktop" ] &&
+        [[ "$app_desktop" != *..* ]] ||
+        fail "apps manifest:$app_line_no: invalid desktop path: $app_desktop"
+
+    app_path="$LAUNCHER_APPS_DIR/$app_file"
+    [ -f "$app_path" ] || fail "staged app package not found: $app_path"
+    actual_app_sha="$(sha256sum "$app_path" | awk '{print $1}')"
+    [ "$actual_app_sha" = "$app_sha" ] ||
+        fail "staged app package sha256 mismatch for $app_pkg: expected $app_sha, got $actual_app_sha"
+    dpkg-deb --info "$app_path" >/dev/null 2>&1 ||
+        fail "not a valid Debian package: $app_path"
+    app_name="$(dpkg-deb -f "$app_path" Package)"
+    app_version="$(dpkg-deb -f "$app_path" Version)"
+    app_arch="$(dpkg-deb -f "$app_path" Architecture)"
+    [ "$app_name" = "$app_pkg" ] ||
+        fail "app package name '$app_name' does not match manifest package '$app_pkg'"
+    [ "$app_version" = "$app_ver" ] ||
+        fail "app package version '$app_version' does not match manifest version '$app_ver' for $app_pkg"
+    [ "$app_arch" = "arm64" ] ||
+        fail "unexpected app package architecture '$app_arch' for $app_pkg (expected arm64)"
+
+    # Never let an app overwrite applaunch or Keyboard-Guide-owned files.
+    while IFS= read -r app_member; do
+        [ -n "$app_member" ] || continue
+        app_owner="$(dpkg-query -S "/$app_member" 2>/dev/null || true)"
+        case "$app_owner" in
+            applaunch:* | "$KEYBOARD_GUIDE_PKG_NAME":*)
+                fail "app package $app_pkg would overwrite $app_owner: /$app_member"
+                ;;
+        esac
+    done < <(dpkg-deb -c "$app_path" |
+        awk '$1 !~ /^d/ { sub(/^\.\//, "", $NF); print $NF }')
+
+    APP_PACKAGES+=("$app_pkg")
+    APP_VERSIONS+=("$app_ver")
+    APP_FILES+=("$app_file")
+    APP_SHAS+=("$app_sha")
+    APP_BINARIES+=("$app_bin")
+    APP_DESKTOPS+=("$app_desktop")
+    APP_COUNT=$((APP_COUNT + 1))
+done <"$LAUNCHER_APPS_MANIFEST"
+[ "$APP_COUNT" -gt 0 ] || fail "CardputerZero apps manifest is empty"
+
+snapshot_installed_packages() {
+    dpkg-query -W -f='${Package}\t${Version}\t${Status}\n' 2>/dev/null |
+        awk -F'\t' '$3 == "install ok installed" { print $1 "\t" $2 }' |
+        LC_ALL=C sort >"$1"
+}
+
+snapshot_installed_packages "$WORK_DIR/pkgs-before"
+{
+    printf '%s\n' "${APP_PACKAGES[@]}"
+    printf '%s\n' "$LAUNCHER_APPS_COMPAT_PACKAGE"
+} | LC_ALL=C sort -u >"$WORK_DIR/apps-allowed"
+
+# The two Cap-CC1101 apps declare Raspberry Pi-only raspi-utils-* packages
+# that do not exist on UNO Q; their binaries only use libgpiod. A tiny
+# provider satisfies the metadata so apt/dpkg stay consistent without
+# installing Raspberry Pi utilities or granting extra privileges.
+say "Installing raspi-utils compatibility provider: $LAUNCHER_APPS_COMPAT_PACKAGE $LAUNCHER_APPS_COMPAT_VERSION"
+compat_dir="$WORK_DIR/raspi-utils-compat"
+install -d -m 0755 "$compat_dir/DEBIAN"
+cat >"$compat_dir/DEBIAN/control" <<EOF
+Package: $LAUNCHER_APPS_COMPAT_PACKAGE
+Version: $LAUNCHER_APPS_COMPAT_VERSION
+Architecture: all
+Maintainer: CardputerZeroQ image pipeline <noreply@cardputerzeroq.invalid>
+Section: misc
+Priority: optional
+Provides: raspi-utils-dt, raspi-utils-core
+Description: UNO Q compatibility provider for CardputerZero Cap-CC1101 apps
+ The Cap-CC1101 application packages declare Raspberry Pi-only
+ raspi-utils-dt and raspi-utils-core dependencies. Their binaries on UNO Q
+ only use libgpiod; this empty provider satisfies the package metadata
+ without installing Raspberry Pi utilities.
+EOF
+chmod 0644 "$compat_dir/DEBIAN/control"
+compat_deb="$WORK_DIR/${LAUNCHER_APPS_COMPAT_PACKAGE}_${LAUNCHER_APPS_COMPAT_VERSION}_all.deb"
+dpkg-deb --build "$compat_dir" "$compat_deb" >/dev/null ||
+    fail "failed to build raspi-utils compatibility provider"
+dpkg -i "$compat_deb" ||
+    fail "failed to install raspi-utils compatibility provider"
+
+say "Refreshing apt package lists for CardputerZero app dependencies"
+if ! DEBIAN_FRONTEND=noninteractive apt-get update; then
+    fail "apt-get update failed while preparing CardputerZero app dependencies"
+fi
+
+# Camera and FactoryTest link libcamera0.8. Pair it with the matching
+# libcamera-ipa from trixie-backports (the image has no libcamera-ipa); using
+# the suite-qualified package avoids upgrading unrelated preinstalled
+# packages and keeps the IPA ABI aligned with libcamera0.8.
+say "Installing libcamera-ipa from trixie-backports for Camera/FactoryTest"
+if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-upgrade \
+    libcamera-ipa/trixie-backports; then
+    fail "failed to install libcamera0.8/libcamera-ipa from trixie-backports"
+fi
+
+app_debs=()
+for ((app_i = 0; app_i < APP_COUNT; app_i++)); do
+    app_debs+=("$LAUNCHER_APPS_DIR/${APP_FILES[$app_i]}")
+done
+say "Installing CardputerZero apps ($APP_COUNT packages) with apt"
+if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    -o APT::Sandbox::User=root \
+    -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+    "${app_debs[@]}"; then
+    warn "CardputerZero app installation failed; collecting diagnostics"
+    dpkg --audit || true
+    apt-get check || true
+    for ((app_i = 0; app_i < APP_COUNT; app_i++)); do
+        dep_status="$(dpkg-query -W -f='${Status}' "${APP_PACKAGES[$app_i]}" 2>/dev/null || true)"
+        say "app package ${APP_PACKAGES[$app_i]}: ${dep_status:-not installed}"
+    done
+    fail "failed to install CardputerZero app packages"
+fi
+apt-get clean >/dev/null 2>&1 || true
+
+snapshot_installed_packages "$WORK_DIR/pkgs-after"
+removed_pkgs="$(comm -23 <(cut -f1 "$WORK_DIR/pkgs-before") <(cut -f1 "$WORK_DIR/pkgs-after"))"
+[ -z "$removed_pkgs" ] ||
+    fail "app installation removed preinstalled packages: $(printf '%s' "$removed_pkgs" | tr '\n' ' ')"
+join -t $'\t' "$WORK_DIR/pkgs-before" "$WORK_DIR/pkgs-after" >"$WORK_DIR/pkgs-joined"
+unexpected_changes="$(awk -F'\t' '
+    NR == FNR { allowed[$1] = 1; next }
+    !($1 in allowed) && $2 != $3 { print $1 " " $2 " -> " $3 }
+' "$WORK_DIR/apps-allowed" "$WORK_DIR/pkgs-joined")"
+[ -z "$unexpected_changes" ] ||
+    fail "app installation changed preinstalled package versions: $unexpected_changes"
+
+for ((app_i = 0; app_i < APP_COUNT; app_i++)); do
+    app_pkg="${APP_PACKAGES[$app_i]}"
+    app_ver="${APP_VERSIONS[$app_i]}"
+    app_bin="${APP_BINARIES[$app_i]}"
+    app_desktop="${APP_DESKTOPS[$app_i]}"
+    app_status="$(dpkg-query -W -f='${Status}' "$app_pkg" 2>/dev/null || true)"
+    [ "$app_status" = "install ok installed" ] ||
+        fail "$app_pkg is not installed/configured (status: ${app_status:-missing})"
+    app_installed_ver="$(dpkg-query -W -f='${Version}' "$app_pkg" 2>/dev/null || true)"
+    [ "$app_installed_ver" = "$app_ver" ] ||
+        fail "$app_pkg version '$app_installed_ver' does not match expected '$app_ver'"
+    [ -x "/$app_bin" ] ||
+        fail "missing executable for $app_pkg: /$app_bin"
+    [ -f "/$app_desktop" ] && [ ! -L "/$app_desktop" ] ||
+        fail "missing regular desktop entry for $app_pkg: /$app_desktop"
+    app_exec="$(grep -m1 '^Exec=' "/$app_desktop" || true)"
+    case "$app_exec" in
+        *"$app_bin"*) ;;
+        *) fail "desktop entry for $app_pkg does not reference /$app_bin: ${app_exec:-missing Exec}" ;;
+    esac
+done
+
+[ -x /usr/share/APPLaunch/bin/M5CardputerZero-APPLaunch ] &&
+    [ -x /usr/share/APPLaunch/bin/LaunchWizard ] ||
+    fail "applaunch files changed after installing CardputerZero apps"
+APPLAUNCH_STATUS_AFTER_APPS="$(dpkg-query -W -f='${Status}' applaunch 2>/dev/null || true)"
+[ "$APPLAUNCH_STATUS_AFTER_APPS" = "hold ok installed" ] ||
+    fail "applaunch is no longer held after app install (status: ${APPLAUNCH_STATUS_AFTER_APPS:-missing})"
+[ -z "$(dpkg --audit 2>/dev/null || true)" ] ||
+    fail "dpkg audit reports an unfinished or broken package state after installing CardputerZero apps"
+if ! DEBIAN_FRONTEND=noninteractive apt-get check >/dev/null 2>&1; then
+    apt-get check || true
+    fail "apt-get check reports broken dependencies after installing CardputerZero apps"
+fi
+say "CardputerZero apps installed: $APP_COUNT packages"
+
 # --- Groups: Q wireless authorization and upstream device groups -----------
 
 say "Configuring Q groups and $LAUNCHER_USER memberships"
@@ -590,6 +808,30 @@ for group in audio video input gpiod; do
     require_group "$group"
 done
 for group in audio video input gpiod; do
+    add_user_to_group "$LAUNCHER_USER" "$group"
+done
+# The released apps carry Raspberry Pi group expectations:
+#   - Cap-CC1101-NFC, Cap-CC1101-SubG-Chat and Cap-LoRa-1262-GPS ship sudoers
+#     rules for %gpio (root for those three binaries only), so their `sudo -n`
+#     desktop entries need a gpio group on UNO Q;
+#   - FactoryTest's polkit rules grant Wi-Fi/power actions to factory-test
+#     (or sudo/netdev/local-active) users, and its postinst leaves membership
+#     to image provisioning.
+# Both groups contain only the launcher user and grant no broader rights than
+# the packages already request.
+for group in gpio factory-test; do
+    if ! getent group "$group" >/dev/null 2>&1; then
+        groupadd --system "$group" || fail "failed to create system group: $group"
+    fi
+    require_group "$group"
+    members="$(group_members "$group")"
+    if [ -n "$members" ]; then
+        while IFS= read -r member; do
+            [ -n "$member" ] || continue
+            [ "$member" = "$LAUNCHER_USER" ] ||
+                fail "group $group has unexpected member '$member' (only $LAUNCHER_USER is allowed)"
+        done < <(printf '%s\n' "$members" | tr ',' '\n')
+    fi
     add_user_to_group "$LAUNCHER_USER" "$group"
 done
 for group in cpq-network cpq-rfkill; do
@@ -607,7 +849,7 @@ for group in cpq-network cpq-rfkill; do
     fi
     add_user_to_group "$LAUNCHER_USER" "$group"
 done
-for group in audio video input gpiod cpq-network cpq-rfkill; do
+for group in audio video input gpiod gpio factory-test cpq-network cpq-rfkill; do
     user_in_group "$LAUNCHER_USER" "$group" ||
         fail "$LAUNCHER_USER is not a member of required group: $group"
 done

@@ -8,8 +8,9 @@ name: Full build (hosted runner)
 # Stage 27-launcher cross-builds and installs APPLaunch and applies the
 # Q boot/permission/update policy, including the LaunchWizard first-boot flow
 # (keyboard guide -> account/password setup -> APPLaunch handoff) and the
-# pinned Keyboard-Guide deb; stage 28-devcfg installs the SE0-SPI devcfg
-# payload and maps devcfg_a/devcfg_b in the flash rawprogram XML. The matrix
+# pinned Keyboard-Guide deb plus the pinned CardputerZero application release
+# debs; stage 28-devcfg installs the SE0-SPI devcfg payload and maps
+# devcfg_a/devcfg_b in the flash rawprogram XML. The matrix
 # runs the whole build once with
 # LAUNCHER_MASK_LIGHTDM=yes (disable + persistent mask) and once with no
 # (disable only), asserting that stages 25/26/27/28 actually ran (never a SKIP)
@@ -89,10 +90,11 @@ jobs:
         with:
           path: cache
           # config/build.conf pins the upstream version/sha256 and the launcher
-          # ref; changing any of them produces a new cache key. cache/ also
-          # holds the launcher SDK/third-party source cache. Both matrix jobs
-          # share this read-only upstream/SDK cache.
-          key: unoq-upstream-${{ hashFiles('config/build.conf') }}
+          # ref; stages/27-launcher/apps.tsv pins the application release debs.
+          # Changing any of them produces a new cache key. cache/ also holds
+          # the launcher SDK/third-party source cache. Both matrix jobs share
+          # this read-only upstream/SDK cache.
+          key: unoq-upstream-${{ hashFiles('config/build.conf', 'stages/27-launcher/apps.tsv') }}
 
       - name: Build image
         run: |
@@ -125,6 +127,9 @@ jobs:
           grep -q 'LaunchWizard first-boot flow: arduino factory credentials installed (arduino/arduino)' build.log
           grep -q 'LaunchWizard first-boot flow installed' build.log
           grep -Fq "Keyboard-Guide ${KEYBOARD_GUIDE_VERSION} installed" build.log
+          app_count="$(grep -Ev '^(#|$)' stages/27-launcher/apps.tsv | wc -l | tr -d ' ')"
+          grep -Fq "CardputerZero apps: ${app_count} packages from " build.log
+          grep -Fq "CardputerZero apps installed: ${app_count} packages" build.log
           ! grep -Eq 'skip 27-launcher|skip 28-devcfg|skipping APPLaunch launcher|skipping verification' build.log
           ! grep -q 'skipping LaunchWizard first-boot flow' build.log
           expected=masked
@@ -223,6 +228,21 @@ jobs:
           grep -Fq 'absent  etc/xdg/autostart/piwiz.desktop' dist/size-report.txt
           grep -Fq 'absent  usr/lib/systemd/system/userconfig.service' dist/size-report.txt
           echo "LaunchWizard first-boot flow, arduino factory account and Keyboard-Guide verified"
+
+      - name: Assert CardputerZero apps in size report
+        run: |
+          set -a
+          . config/build.conf
+          set +a
+          app_count="$(grep -Ev '^(#|$)' stages/27-launcher/apps.tsv | wc -l | tr -d ' ')"
+          test "$(grep -c '^app: ' dist/size-report.txt)" -eq "$app_count"
+          grep -Fq 'LAUNCHER_APPS_COMPAT=cardputerq-raspi-utils-compat=0~unoq1' dist/size-report.txt
+          grep -Fq 'app: camera version=1.0.4-m5stack1 status=install ok installed binary=present desktop=present' dist/size-report.txt
+          grep -Fq 'app: factorytest version=1.0.3-m5stack1 status=install ok installed binary=present desktop=present' dist/size-report.txt
+          grep -Fq 'app: m5cardputerzero-cap-cc1101-nfc version=1.0.1 status=install ok installed binary=present desktop=present' dist/size-report.txt
+          grep -Fq 'app: m5cardputerzero-cap-lora-1262 version=1.0.5-m5stack1 status=install ok installed binary=present desktop=present' dist/size-report.txt
+          grep -Fq 'app compat provider: cardputerq-raspi-utils-compat version=0~unoq1 status=install ok installed provides=raspi-utils-dt, raspi-utils-core' dist/size-report.txt
+          echo "CardputerZero apps verified: $app_count packages"
 
       - name: Assert devcfg SPI mapping in size report
         run: |
