@@ -30,10 +30,18 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 240
+    # Show the LightDM end state in the run list instead of a bare yes/no.
+    # The matrix still passes LAUNCHER_MASK_LIGHTDM (yes/no) so the
+    # artifact names stay unoq-image-mask-<yes|no>.
+    name: build (${{ matrix.lightdm_label }})
     strategy:
       fail-fast: false
       matrix:
-        launcher_mask_lightdm: ["yes", "no"]
+        include:
+          - launcher_mask_lightdm: "yes"
+            lightdm_label: lightdm-masked
+          - launcher_mask_lightdm: "no"
+            lightdm_label: lightdm-disable-only
     env:
       # Faster repack for CI. Image content is unaffected; release builds
       # should use the config default (19).

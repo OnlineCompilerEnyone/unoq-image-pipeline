@@ -175,7 +175,8 @@ manually dispatch `.github/workflows/full-build.yml`. Do not run
 
 # 2. Run the full pipeline on GitHub: push to test/full-build or dispatch
 #    .github/workflows/full-build.yml from the Actions tab (matrix runs
-#    LAUNCHER_MASK_LIGHTDM=yes and no)
+#    LAUNCHER_MASK_LIGHTDM=yes as "build (lightdm-masked)" and
+#    LAUNCHER_MASK_LIGHTDM=no as "build (lightdm-disable-only)")
 
 # 3. After downloading unoq-image-mask-yes (or -no), verify it
 ./tests/verify-image.sh
@@ -962,7 +963,9 @@ ARDUINO_FLASHER_ADDITIONAL_URLS=http://127.0.0.1:8000/info.json \
   runner.
 - `.github/workflows/full-build.yml` runs the whole pipeline on a
   GitHub-hosted runner (manual dispatch, or push to `test/full-build`) with a
-  matrix over `LAUNCHER_MASK_LIGHTDM=yes` and `no`. Each job builds the
+  matrix over `LAUNCHER_MASK_LIGHTDM=yes` and `no`, shown in the run list as
+  `build (lightdm-masked)` (disable + persistent mask, the default image) and
+  `build (lightdm-disable-only)` (disable only, no mask). Each job builds the
   CardputerZeroQ drivers inside the arm64 chroot in the same pass, verifies
   them with `tests/verify-driver.sh`, cross-builds and installs APPLaunch with
   stage 27 and verifies it with `tests/verify-launcher.sh`, verifies the ESP
