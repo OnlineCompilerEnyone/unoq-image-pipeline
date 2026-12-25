@@ -872,8 +872,9 @@ handled above, so stage 27 installs the other 13 from
 (absolute or repo-relative); each tab-separated row defines `package`, GitHub
 repository, release asset prefix, the installed executable path and
 desktop-entry path. On every build the host queries the repository's releases
-API (`/releases?per_page=100`), and `resolve-release.py` picks the newest
-non-draft, non-prerelease release having exactly one asset named
+API (`/releases/latest`). The release GitHub designates as Latest must be
+published and stable. There is no fallback to older tags. The resolver
+`resolve-release.py` requires exactly one asset named
 `<prefix><version>_m5stack1_arm64.deb`. It downloads that deb into
 `work/cardputerzero-apps` (`LAUNCHER_APPS_CACHE_DIR` overrides; cached files
 are reused only on an exact GitHub SHA256 digest match), verifies the GitHub

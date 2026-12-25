@@ -76,8 +76,11 @@ rm -rf "$SRC"
 git init -q "$SRC"
 git -C "$SRC" remote add origin "$CPQ_REPO_URL"
 git -C "$SRC" sparse-checkout set "${SPARSE_DIRS[@]}"
-git -C "$SRC" fetch -q --depth 1 --filter=blob:none origin "$CPQ_REF"
-git -C "$SRC" checkout -q FETCH_HEAD
+# shellcheck source=../../lib/git-retry.sh
+source "$REPO_ROOT/lib/git-retry.sh"
+git_retry -C "$SRC" fetch -q --depth 1 --filter=blob:none origin "$CPQ_REF"
+# Partial checkouts may fetch missing blobs.
+git_retry -C "$SRC" checkout -q FETCH_HEAD
 CPQ_COMMIT="$(git -C "$SRC" rev-parse HEAD)"
 case "$CPQ_COMMIT" in
     "$CPQ_REF"*) ;;

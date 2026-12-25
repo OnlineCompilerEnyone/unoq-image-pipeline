@@ -418,7 +418,7 @@ for ((app_i = 0; app_i < APPS_COUNT; app_i++)); do
         -H 'Accept: application/vnd.github+json' \
         ${api_auth_args[@]+"${api_auth_args[@]}"} \
         -o "$api_json" \
-        "https://api.github.com/repos/$app_repo/releases?per_page=100"; then
+        "https://api.github.com/repos/$app_repo/releases/latest"; then
         rm -f "$api_json"
         die "failed to query GitHub releases for $app_pkg ($app_repo)"
     fi

@@ -624,7 +624,7 @@ upstream 20261109 image does not ship: Recorder, Compass, Camera, FactoryTest,
 Files, Music, IR-Chat, Piano, IR-Remote, Cap CC1101 SubG-Chat/NFC and Cap
 LoRa-1262/GPS (Keyboard-Guide is already installed above). On **every build**
 stage 27 queries each app's GitHub repository for its latest non-prerelease
-release (`/repos/<owner>/<repo>/releases`), selects the single
+release (`/repos/<owner>/<repo>/releases/latest`), selects the single
 `*_m5stack1_arm64.deb` asset matching the manifest's asset prefix, downloads
 it into `work/cardputerzero-apps` (or `LAUNCHER_APPS_CACHE_DIR`), and verifies
 the GitHub SHA256 digest when the API provides one. `GH_TOKEN` or
@@ -633,7 +633,8 @@ anonymous 60/hour limit applies. The manifest
 [stages/27-launcher/apps.tsv](stages/27-launcher/apps.tsv) defines each app's
 package name, GitHub repository, asset prefix, installed binary and desktop
 entry, so the build fails if the latest release no longer matches that
-contract or the downloaded package's `Package`, `Version` or
+contract. It never falls back to a previous release. It also fails if the
+downloaded package's `Package`, `Version` or
 `Architecture: arm64` is wrong. Inside the chroot it re-verifies the staged
 files,
 refuses any payload that would overwrite an `applaunch` or Keyboard-Guide

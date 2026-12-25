@@ -1462,6 +1462,28 @@ if [ -f "$APPS_MANIFEST" ]; then
     assert_eq "apps manifest row count" "13" "$app_rows"
 fi
 
+# Exercise Git retries without network access or real delays.
+check_git_retry() (
+    source "$REPO_ROOT/lib/git-retry.sh"
+    attempts=0
+    git() {
+        attempts=$((attempts + 1))
+        [ "$*" = "fetch origin pinned" ] || return 1
+        [ "$attempts" -ge "$succeed_at" ] || return 128
+    }
+    sleep() { :; }
+    succeed_at="$1"
+    result=0
+    git_retry fetch origin pinned || result=$?
+    echo "$attempts:$result"
+)
+run_stdout check_git_retry 1
+assert_eq "git retry: no extra requests on success" "1:0" "$LAST_OUT"
+run_stdout check_git_retry 3
+assert_eq "git retry: transient failure recovers" "3:0" "$LAST_OUT"
+run_stdout check_git_retry 5
+assert_eq "git retry: persistent error propagates" "4:128" "$LAST_OUT"
+
 # --- latest release resolution ----------------------------------------------
 
 echo "== release resolver"
@@ -1469,47 +1491,19 @@ RESOLVER="$REPO_ROOT/stages/27-launcher/resolve-release.py"
 assert_present "release resolver exists" "$RESOLVER"
 if [ -f "$RESOLVER" ]; then
     cat >"$T/releases.json" <<'EOF'
-[
-  {
-    "tag_name": "v2.0.0",
-    "draft": false,
-    "prerelease": false,
-    "published_at": "2026-12-01T00:00:00Z",
-    "assets": [
-      {
-        "name": "Camera_2.0.0_m5stack1_arm64.deb",
-        "browser_download_url": "https://github.com/CardputerZero/Camera/releases/download/v2.0.0/Camera_2.0.0_m5stack1_arm64.deb",
-        "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-      }
-    ]
-  },
-  {
-    "tag_name": "v3.0.0-rc1",
-    "draft": false,
-    "prerelease": true,
-    "published_at": "2026-12-02T00:00:00Z",
-    "assets": [
-      {
-        "name": "Camera_3.0.0_m5stack1_arm64.deb",
-        "browser_download_url": "https://github.com/CardputerZero/Camera/releases/download/v3.0.0-rc1/Camera_3.0.0_m5stack1_arm64.deb",
-        "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-      }
-    ]
-  },
-  {
-    "tag_name": "v1.0.4",
-    "draft": false,
-    "prerelease": false,
-    "published_at": "2026-11-01T00:00:00Z",
-    "assets": [
-      {
-        "name": "Camera_1.0.4_m5stack1_arm64.deb",
-        "browser_download_url": "https://github.com/CardputerZero/Camera/releases/download/v1.0.4/Camera_1.0.4_m5stack1_arm64.deb",
-        "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-      }
-    ]
-  }
-]
+{
+  "tag_name": "v2.0.0",
+  "draft": false,
+  "prerelease": false,
+  "published_at": "2026-12-01T00:00:00Z",
+  "assets": [
+    {
+      "name": "Camera_2.0.0_m5stack1_arm64.deb",
+      "browser_download_url": "https://github.com/CardputerZero/Camera/releases/download/v2.0.0/Camera_2.0.0_m5stack1_arm64.deb",
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ]
+}
 EOF
     run_stdout python3 "$RESOLVER" "$T/releases.json" "Camera_"
     assert_rc "release resolver: selects latest stable asset" 0
@@ -1517,21 +1511,28 @@ EOF
         "Camera_2.0.0_m5stack1_arm64.deb	https://github.com/CardputerZero/Camera/releases/download/v2.0.0/Camera_2.0.0_m5stack1_arm64.deb	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa	v2.0.0" \
         "$LAST_OUT"
 
+    for flag in draft prerelease; do
+        sed "s/\"$flag\": false/\"$flag\": true/" "$T/releases.json" >"$T/invalid-release.json"
+        run python3 "$RESOLVER" "$T/invalid-release.json" "Camera_"
+        assert_rc "release resolver: rejects $flag" 2
+    done
+    { echo '['; cat "$T/releases.json"; echo ']'; } >"$T/history.json"
+    run python3 "$RESOLVER" "$T/history.json" "Camera_"
+    assert_rc "release resolver: rejects release history even with a matching asset" 2
+
     cat >"$T/releases-nodigest.json" <<'EOF'
-[
-  {
-    "tag_name": "v1.0.4",
-    "draft": false,
-    "prerelease": false,
-    "published_at": "2026-11-01T00:00:00Z",
-    "assets": [
-      {
-        "name": "Camera_1.0.4_m5stack1_arm64.deb",
-        "browser_download_url": "https://github.com/CardputerZero/Camera/releases/download/v1.0.4/Camera_1.0.4_m5stack1_arm64.deb"
-      }
-    ]
-  }
-]
+{
+  "tag_name": "v1.0.4",
+  "draft": false,
+  "prerelease": false,
+  "published_at": "2026-11-01T00:00:00Z",
+  "assets": [
+    {
+      "name": "Camera_1.0.4_m5stack1_arm64.deb",
+      "browser_download_url": "https://github.com/CardputerZero/Camera/releases/download/v1.0.4/Camera_1.0.4_m5stack1_arm64.deb"
+    }
+  ]
+}
 EOF
     run_stdout python3 "$RESOLVER" "$T/releases-nodigest.json" "Camera_"
     assert_rc "release resolver: accepts a release without a digest" 0
@@ -1540,44 +1541,40 @@ EOF
         "$LAST_OUT"
 
     cat >"$T/releases-none.json" <<'EOF'
-[
-  {
-    "tag_name": "v1.0.0",
-    "draft": false,
-    "prerelease": false,
-    "published_at": "2026-11-01T00:00:00Z",
-    "assets": [
-      {
-        "name": "Other_1.0.0_m5stack1_arm64.deb",
-        "browser_download_url": "https://github.com/CardputerZero/Camera/releases/download/v1.0.0/Other_1.0.0_m5stack1_arm64.deb"
-      }
-    ]
-  }
-]
+{
+  "tag_name": "v1.0.0",
+  "draft": false,
+  "prerelease": false,
+  "published_at": "2026-11-01T00:00:00Z",
+  "assets": [
+    {
+      "name": "Other_1.0.0_m5stack1_arm64.deb",
+      "browser_download_url": "https://github.com/CardputerZero/Camera/releases/download/v1.0.0/Other_1.0.0_m5stack1_arm64.deb"
+    }
+  ]
+}
 EOF
     run python3 "$RESOLVER" "$T/releases-none.json" "Camera_"
     assert_rc "release resolver: rejects a release without a matching asset" 2
-    assert_contains "release resolver: names the unmatched prefix" "no non-prerelease release has an asset matching Camera_"
+    assert_contains "release resolver: names the unmatched prefix" "latest release has no asset matching Camera_"
 
     cat >"$T/releases-ambiguous.json" <<'EOF'
-[
-  {
-    "tag_name": "v1.0.0",
-    "draft": false,
-    "prerelease": false,
-    "published_at": "2026-11-01T00:00:00Z",
-    "assets": [
-      {
-        "name": "Camera_1.0.0_m5stack1_arm64.deb",
-        "browser_download_url": "https://github.com/CardputerZero/Camera/releases/download/v1.0.0/Camera_1.0.0_m5stack1_arm64.deb"
-      },
-      {
-        "name": "Camera_1.0.1_m5stack1_arm64.deb",
-        "browser_download_url": "https://github.com/CardputerZero/Camera/releases/download/v1.0.0/Camera_1.0.1_m5stack1_arm64.deb"
-      }
-    ]
-  }
-]
+{
+  "tag_name": "v1.0.0",
+  "draft": false,
+  "prerelease": false,
+  "published_at": "2026-11-01T00:00:00Z",
+  "assets": [
+    {
+      "name": "Camera_1.0.0_m5stack1_arm64.deb",
+      "browser_download_url": "https://github.com/CardputerZero/Camera/releases/download/v1.0.0/Camera_1.0.0_m5stack1_arm64.deb"
+    },
+    {
+      "name": "Camera_1.0.1_m5stack1_arm64.deb",
+      "browser_download_url": "https://github.com/CardputerZero/Camera/releases/download/v1.0.0/Camera_1.0.1_m5stack1_arm64.deb"
+    }
+  ]
+}
 EOF
     run python3 "$RESOLVER" "$T/releases-ambiguous.json" "Camera_"
     assert_rc "release resolver: rejects multiple matching assets" 2

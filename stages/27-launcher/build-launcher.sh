@@ -89,8 +89,12 @@ else
     git -C "$SRC" remote add origin "$REPO_URL"
 fi
 
+# A transient GitHub error should not discard the completed driver build.
+# Retry only network operations. Keep the pinned commit check mandatory.
+# shellcheck source=../../lib/git-retry.sh
+source "$(dirname "$0")/../../lib/git-retry.sh"
 say "Fetching $REPO_URL @ $REF"
-git -C "$SRC" fetch -q --depth 1 origin "$REF"
+git_retry -C "$SRC" fetch -q --depth 1 origin "$REF"
 git -C "$SRC" checkout -q --force FETCH_HEAD
 ACTUAL_COMMIT="$(git -C "$SRC" rev-parse HEAD)"
 [ "$ACTUAL_COMMIT" = "$REF" ] || fail "fetched commit $ACTUAL_COMMIT does not match pinned REF $REF"
@@ -98,7 +102,7 @@ ACTUAL_COMMIT="$(git -C "$SRC" rev-parse HEAD)"
 say "Updating launcher submodules (SDK, AppStore, Calculator)"
 git -C "$SRC" submodule sync --quiet
 for submodule in SDK projects/AppStore projects/Calculator; do
-    git -C "$SRC" submodule update --init --depth 1 "$submodule" ||
+    git_retry -C "$SRC" submodule update --init --depth 1 "$submodule" ||
         fail "failed to initialize submodule $submodule"
 done
 
