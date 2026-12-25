@@ -92,8 +92,8 @@ the flasher programs the SPI devcfg required by the CardputerQ M5IO-HUB.
    upstream version, upstream sha256 and build timestamp; stage 25 writes
    (replacing its own keys on rerun) `CPQ_REPO`, `CPQ_COMMIT`, `CPQ_KVERS` and
    `CPQ_PATCHES`, and stage 26
-   appends `CPQ_EFI_DTB`, `CPQ_EFI_ENTRY`, `CPQ_BOOT_TIMEOUT` and
-   `CPQ_STOCK_ENTRY`. Stage 27 appends `LAUNCHER_PACKAGE`, `LAUNCHER_VERSION`,
+   appends `CPQ_EFI_DTB`, `CPQ_EFI_ENTRY`, `CPQ_EFI_VIDEO`, `CPQ_BOOT_TIMEOUT`
+   and `CPQ_STOCK_ENTRY`. Stage 27 appends `LAUNCHER_PACKAGE`, `LAUNCHER_VERSION`,
    `LAUNCHER_SHA256`, `LAUNCHER_SOURCE`, `LAUNCHER_REPO`, `LAUNCHER_COMMIT`,
    `LAUNCHER_USER`, `LAUNCHER_KIOSK`, `LAUNCHER_MASK_LIGHTDM`,
    `LAUNCHER_PLATFORM`, `LAUNCHER_LIGHTDM_STATE`,
@@ -137,9 +137,10 @@ the flasher programs the SPI devcfg required by the CardputerQ M5IO-HUB.
    stock DTB (`/dtb/qcom/qrb2210-arduino-imola.dtb` and its overlays), and
    never edits the stock entries under `/loader/entries/`. Stage 26 only adds
    `/dtb/qcom/qrb2210-arduino-imola-cardputerzeroq.dtb` and
-   `/loader/entries/cardputerzeroq.conf`, switches `loader.conf` to that
-   entry with `CPQ_EFI_TIMEOUT`, and installs `cardputerzeroq-boot-mode`. It
-   never regenerates U-Boot `boot.img` or changes the partition layout.
+   `/loader/entries/cardputerzeroq.conf` (extending its `options` with
+   `CPQ_EFI_VIDEO`), switches `loader.conf` to that entry with
+   `CPQ_EFI_TIMEOUT`, and installs `cardputerzeroq-boot-mode`. It never
+   regenerates U-Boot `boot.img` or changes the partition layout.
    Stage 28 only adds `flash/devcfg_SPI.mbn` and maps `devcfg_a`/`devcfg_b` to
    it; stock `flash/devcfg.mbn`, `boot.img`, `qupfw` and all other flash files
    stay unchanged.
@@ -505,14 +506,16 @@ removing the chroot build directory.
 - derives `/loader/entries/cardputerzeroq.conf` from the stock boot-kernel
   entry: it removes any active `devicetree` line, sets the title to
   `Debian GNU/Linux 13 (trixie) - CardputerZeroQ`, keeps the stock
-  `linux`/`initrd`/`options` lines, and appends
+  `linux`/`initrd`/`options` lines, appends `CPQ_EFI_VIDEO` to the active
+  `options` line when non-empty (once; default
+  `video=DSI-1:320x170-16`), and appends
   `devicetree /dtb/qcom/qrb2210-arduino-imola-cardputerzeroq.dtb`;
 - rewrites `/loader/loader.conf` by dropping the active `default` and
   `timeout` lines (other lines and comments stay) and appending
   `default cardputerzeroq.conf` and `timeout 0`;
 - installs `/usr/local/bin/cardputerzeroq-boot-mode` in the rootfs and
-  appends `CPQ_EFI_DTB`, `CPQ_EFI_ENTRY`, `CPQ_BOOT_TIMEOUT` and
-  `CPQ_STOCK_ENTRY` to `/etc/buildinfo`.
+  appends `CPQ_EFI_DTB`, `CPQ_EFI_ENTRY`, `CPQ_EFI_VIDEO`, `CPQ_BOOT_TIMEOUT`
+  and `CPQ_STOCK_ENTRY` to `/etc/buildinfo`.
 
 The entry name comes from `CPQ_EFI_ENTRY` (validated as a plain `.conf`
 filename, and rejected if it would overwrite the stock entry); the stock
@@ -522,6 +525,18 @@ entry with an active `devicetree` line). `CPQ_EFI_TIMEOUT` is validated as a
 non-negative number or `menu-force`/`menu-hidden`/`menu-disabled`. Stock
 entries, the stock DTB, the kernel/initrd files and `systemd-bootaa64.efi`
 are never modified.
+
+**Q 16bpp RGB565 fbdev.** `CPQ_EFI_VIDEO` (default
+`video=DSI-1:320x170-16`) is validated as a single `video=...` token and
+appended to the driver entry's active `options`; it makes the `msm_dpu` DRM
+fbdev expose 16bpp RGB565 `/dev/fb0` (320x170, stride 640, smem 110592). The
+Q DPU scans RGB565 directly, so Cardputer Zero applications such as cpzcat
+work without a virtual framebuffer, relay or GPU conversion, and
+APPLaunch/LVGL 9.5/Keyboard-Guide adapt to 16bpp. `DSI-1` and `320x170` must
+match the Q panel's connector/mode; set `CPQ_EFI_VIDEO=""` to keep the
+upstream 32bpp XRGB8888 fbdev (Q-native apps that hardcode XRGB8888 must
+query `FBIOGET_VSCREENINFO` instead). Verified on Q (7.2.11-arduino1+) on
+2026-12-25.
 
 **Timeout and scheme selection.** `CPQ_EFI_TIMEOUT=0` means systemd-boot
 boots the default entry immediately; per systemd-boot behavior, holding a key
@@ -1045,8 +1060,9 @@ and checks the CardputerZeroQ installation:
   symlink, executable `cpq-audio-gpio.sh`, `m5hub_main_probe.py`,
   `m5io_hubdev.py`, `m5io_hub_ota.py` and `cardputerzeroq-boot-mode`,
 - `PRODUCT`, `UPSTREAM_VERSION`, `CPQ_REPO`, `CPQ_COMMIT`, `CPQ_KVERS`,
-  `CPQ_PATCHES`, `CPQ_EFI_DTB`, `CPQ_EFI_ENTRY`, `CPQ_BOOT_TIMEOUT` and
-  `CPQ_STOCK_ENTRY` in `/etc/buildinfo`, with no duplicate keys,
+  `CPQ_PATCHES`, `CPQ_EFI_DTB`, `CPQ_EFI_ENTRY`, `CPQ_EFI_VIDEO`,
+  `CPQ_BOOT_TIMEOUT` and `CPQ_STOCK_ENTRY` in `/etc/buildinfo`, with no
+  duplicate keys,
 - unless `CPQ_KEEP_BUILD_DEPS=yes`, that no `gcc`/`linux-headers-*` packages
   remain in dpkg status; leftover apt caches/lists are informational warnings.
 
@@ -1208,7 +1224,8 @@ optional image path, default `work/upstream/*/disk-sdcard.img1`) and checks:
 - `/loader/entries/<CPQ_EFI_ENTRY>` exists, its title mentions
   CardputerZeroQ, its active `devicetree` line points at
   `/dtb/qcom/qrb2210-arduino-imola-cardputerzeroq.dtb`, and its `linux` and
-  `initrd` targets exist on the ESP,
+  `initrd` targets exist on the ESP; when `CPQ_EFI_VIDEO` is set its active
+  `options` contain that token exactly once,
 - the stock boot-kernel entry exists and has no active `devicetree` line,
 - the merged DTB passes `fdtget` checks (SE0 SPI `okay`, SE0 I2C and
   `encoder@58` `disabled`, `spidev@0` compatible `m5stack,m5io-hub`) and
@@ -1233,6 +1250,8 @@ password (account stays `arduino`), and hands off to APPLaunch; verify
 disabled afterwards, no expansion/migration/Pi artifacts exist, and
 `systemctl is-active APPLaunch` (user manager UID 1000) runs with LightDM
 disabled/masked (no desktop/login). Then check the 320x170 APPLaunch UI,
+`/sys/class/graphics/fb0` (`bits_per_pixel=16`, `stride=640`, 320x170), that
+cpzcat and LVGL apps render correctly without color separation,
 keyboard/backlight, audio and battery on the CardputerQ panel, that the Q
 groups and polkit/rfkill/audio rules work without an interactive login, that
 `applaunch` is held and the self-updater masked, that `/`, `/etc`, `/usr` are

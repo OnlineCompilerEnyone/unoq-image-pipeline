@@ -521,15 +521,22 @@ check_buildinfo() {
         done
     fi
     for key in PRODUCT UPSTREAM_VERSION CPQ_REPO CPQ_COMMIT CPQ_KVERS CPQ_PATCHES \
-        CPQ_EFI_DTB CPQ_EFI_ENTRY CPQ_BOOT_TIMEOUT CPQ_STOCK_ENTRY; do
+        CPQ_EFI_DTB CPQ_EFI_ENTRY CPQ_EFI_VIDEO CPQ_BOOT_TIMEOUT CPQ_STOCK_ENTRY; do
         val="$(awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' \
             "$file" 2>/dev/null || true)"
         expected=""
         case "$key" in
             PRODUCT) expected="${PRODUCT_NAME:-}" ;;
             UPSTREAM_VERSION) expected="${UPSTREAM_VERSION:-}" ;;
+            CPQ_EFI_VIDEO) expected="${CPQ_EFI_VIDEO:-}" ;;
         esac
-        if [ -z "$val" ]; then
+        if [ "$key" = "CPQ_EFI_VIDEO" ]; then
+            if [ "$val" = "$expected" ]; then
+                ok "$key=${val:-<empty>}"
+            else
+                fail "/etc/buildinfo: $key='$val' does not match config ('$expected')"
+            fi
+        elif [ -z "$val" ]; then
             fail "/etc/buildinfo: missing or empty $key="
         elif [ -n "$expected" ] && [ "$val" != "$expected" ]; then
             fail "/etc/buildinfo: $key=$val does not match config ($expected)"

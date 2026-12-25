@@ -80,11 +80,14 @@ modified.
   from stage 26 are preserved).
 - `stages/26-efi-boot/`: mounts the ESP (`ESP_PARTITION` =
   `disk-sdcard.img1`) and rootfs, installs the merged DTB, creates
-  `/loader/entries/<CPQ_EFI_ENTRY>` from the stock boot-kernel entry, sets
+  `/loader/entries/<CPQ_EFI_ENTRY>` from the stock boot-kernel entry, appends
+  `CPQ_EFI_VIDEO` to its active `options` (default
+  `video=DSI-1:320x170-16`, Q 16bpp RGB565 fbdev; empty keeps 32bpp), sets
   `loader.conf` default/timeout, and installs `cardputerzeroq-boot-mode` from
-  `files/usr/local/bin/`. It validates the entry name/timeout, refuses to
-  overwrite the stock entry, and requires the ESP stock DTB and video/sound
-  overlay to be byte-identical to the rootfs copies stage 25 merged.
+  `files/usr/local/bin/`. It validates the entry name/timeout/video token,
+  refuses to overwrite the stock entry, and requires the ESP stock DTB and
+  video/sound overlay to be byte-identical to the rootfs copies stage 25
+  merged.
 - `stages/28-devcfg/`: host-side, root-free stage that installs the pinned
   Arduino `devcfg_SPI.mbn` as `EXTRACT_DIR/<top>/flash/devcfg_SPI.mbn` and
   maps the `devcfg_a`/`devcfg_b` entries in `flash/rawprogram*.xml` to it
@@ -269,9 +272,10 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
    stock DTB (`/dtb/qcom/qrb2210-arduino-imola.dtb` and its overlays) or stock
    systemd-boot entries, and never change the partition layout. Stage 26 only
    adds `/dtb/qcom/qrb2210-arduino-imola-cardputerzeroq.dtb` and
-   `/loader/entries/<CPQ_EFI_ENTRY>`, switches `loader.conf` default/timeout,
-   and installs `cardputerzeroq-boot-mode`; the stock entry stays as the
-   fallback. Never regenerate U-Boot `boot.img`. The only allowed vendor
+   `/loader/entries/<CPQ_EFI_ENTRY>` (with `CPQ_EFI_VIDEO` in its `options`),
+   switches `loader.conf` default/timeout, and installs
+   `cardputerzeroq-boot-mode`; the stock entry stays as the fallback. Never
+   regenerate U-Boot `boot.img`. The only allowed vendor
    firmware change is stage 28's `devcfg_a`/`devcfg_b` programming mapping in
    `flash/rawprogram*.xml` pointing at Arduino's `devcfg_SPI.mbn`; keep stock
    `flash/devcfg.mbn` and never alter `boot.img`, `qupfw` or other flash files.
@@ -293,8 +297,8 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
     `git ls-remote <url> main`. Local backports live in
     `stages/25-cardputerzeroq/patches/` and must be recorded; `/etc/buildinfo`
     carries `CPQ_REPO`, `CPQ_COMMIT`, `CPQ_KVERS`, `CPQ_PATCHES` and the EFI
-    keys `CPQ_EFI_DTB`, `CPQ_EFI_ENTRY`, `CPQ_BOOT_TIMEOUT` and
-    `CPQ_STOCK_ENTRY`.
+    keys `CPQ_EFI_DTB`, `CPQ_EFI_ENTRY`, `CPQ_EFI_VIDEO`, `CPQ_BOOT_TIMEOUT`
+    and `CPQ_STOCK_ENTRY`.
 12. Keep the launcher source pinned. `LAUNCHER_REF` pins the full
     `CardputerZero/launcher` commit and `LAUNCHER_VERSION` pins the package
     version; bump both together and keep `LAUNCHER_VERSION` newer than the

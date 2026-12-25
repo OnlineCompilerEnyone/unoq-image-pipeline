@@ -521,7 +521,7 @@ EOF
             echo "missing or not executable: /usr/local/bin/cardputerzeroq-boot-mode"
         fi
         echo "-- /etc/buildinfo (EFI)"
-        grep -E '^(CPQ_EFI_DTB|CPQ_EFI_ENTRY|CPQ_BOOT_TIMEOUT|CPQ_STOCK_ENTRY)=' \
+        grep -E '^(CPQ_EFI_DTB|CPQ_EFI_ENTRY|CPQ_EFI_VIDEO|CPQ_BOOT_TIMEOUT|CPQ_STOCK_ENTRY)=' \
             "$MNT/etc/buildinfo" 2>/dev/null | sort || true
     else
         echo "ESP image not found or not mounted (${ESP_PARTITION:-disk-sdcard.img1})"

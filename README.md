@@ -101,7 +101,7 @@ tests/verify-launcher.sh     applaunch package/update lock, platform marker, gro
                              LightDM state, kiosk state, LaunchWizard first boot,
                              Keyboard-Guide, arduino factory account, user link,
                              ADB, buildinfo
-tests/verify-efi.sh          ESP entries, loader.conf, merged DTB
+tests/verify-efi.sh          ESP entries, loader.conf, options (video=), merged DTB
 tests/verify-devcfg.sh       flash/devcfg_SPI.mbn hash, devcfg_a/b mapping, stock devcfg
 tests/size-report.sh         rootfs/ESP/home size + launcher/driver/EFI inventory (CI, root)
 ```
@@ -210,6 +210,7 @@ Edit `config/build.conf`:
 | `CPQ_BUILD_PACKAGES` | extra space-separated apt packages for the driver build; purged unless `CPQ_KEEP_BUILD_DEPS=yes` |
 | `CPQ_EFI_ENTRY` | systemd-boot entry for the merged DTB (`cardputerzeroq.conf`; must be a plain `.conf` filename) |
 | `CPQ_EFI_TIMEOUT` | `loader.conf` timeout in seconds (`0` boots the default immediately; hold a key for the menu; `menu-*` values accepted) |
+| `CPQ_EFI_VIDEO` | kernel `video=` token appended to the driver entry's `options` (`video=DSI-1:320x170-16` selects the Q 16bpp RGB565 fbdev; empty keeps the upstream 32bpp XRGB8888 default) |
 | `CPQ_DEVCFG_SPI_SHA256` | pinned SHA256 of Arduino's `devcfg_SPI.mbn` (stage 28); required for CardputerQ's SE0 SPI mode |
 | `CPQ_DEVCFG_SPI_FILE` | optional override for the devcfg asset path (absolute or repo-relative); empty uses `stages/28-devcfg/files/devcfg_SPI.mbn`; must match the pinned SHA256 |
 | `LAUNCHER_ENABLE` | `yes` to install APPLaunch (stage 27); `no` skips it |
@@ -274,9 +275,9 @@ silently follow `latest`: it can lag the `releases` array.
    `CPQ_*` variables; stage
    [25-cardputerzeroq](stages/25-cardputerzeroq/run.sh) builds and installs
    it. See below.
-5. **EFI boot defaults** — `ESP_PARTITION`, `CPQ_EFI_ENTRY` and
-   `CPQ_EFI_TIMEOUT` configure the systemd-boot entry and timeout added by
-   stage [26-efi-boot](stages/26-efi-boot/run.sh). See below.
+5. **EFI boot defaults** — `ESP_PARTITION`, `CPQ_EFI_ENTRY`, `CPQ_EFI_VIDEO` and
+   `CPQ_EFI_TIMEOUT` configure the systemd-boot entry, its kernel video option
+   and timeout added by stage [26-efi-boot](stages/26-efi-boot/run.sh). See below.
 6. **APPLaunch launcher** — configure the pinned launcher source or a
    prebuilt package with `LAUNCHER_*`; stage
    [27-launcher](stages/27-launcher/run.sh) builds/installs it and enables the
@@ -434,18 +435,32 @@ stage 25 into the default boot scheme:
 - Installs `work/cardputerzeroq-efi/qrb2210-arduino-imola-cardputerzeroq.dtb`
   as `/dtb/qcom/qrb2210-arduino-imola-cardputerzeroq.dtb` on the ESP.
 - Creates `/loader/entries/cardputerzeroq.conf` from the stock boot-kernel
-  entry, with title `Debian GNU/Linux 13 (trixie) - CardputerZeroQ` and
+  entry, with title `Debian GNU/Linux 13 (trixie) - CardputerZeroQ`,
+  `options` extended by `CPQ_EFI_VIDEO` (default
+  `video=DSI-1:320x170-16`) and
   `devicetree /dtb/qcom/qrb2210-arduino-imola-cardputerzeroq.dtb`.
 - Verifies that the ESP's stock `qrb2210-arduino-imola.dtb` and
   `qrb2210-arduino-imola-video_sound-usbc.dtbo` are byte-identical to the
   rootfs kernel package copies the merged DTB was built from, and refuses to
-  overwrite the stock boot entry or use an unsafe entry name/timeout.
+  overwrite the stock boot entry or use an unsafe entry name/timeout/video
+  token.
 - Sets `/loader/loader.conf` to `default cardputerzeroq.conf` and
   `timeout 0`. systemd-boot boots the default immediately; holding a key
   during boot still forces the menu.
 - Installs `/usr/local/bin/cardputerzeroq-boot-mode` and appends
-  `CPQ_EFI_DTB`, `CPQ_EFI_ENTRY`, `CPQ_BOOT_TIMEOUT` and `CPQ_STOCK_ENTRY` to
-  `/etc/buildinfo`.
+  `CPQ_EFI_DTB`, `CPQ_EFI_ENTRY`, `CPQ_EFI_VIDEO`, `CPQ_BOOT_TIMEOUT` and
+  `CPQ_STOCK_ENTRY` to `/etc/buildinfo`.
+
+**Q 16bpp RGB565 fbdev.** With the default
+`CPQ_EFI_VIDEO="video=DSI-1:320x170-16"`, the driver entry's kernel command
+line asks the `msm_dpu` DRM fbdev for 16bpp RGB565 (`/dev/fb0` 320x170,
+stride 640, smem 110592). The Q DPU scans RGB565 directly, so Cardputer Zero
+applications such as cpzcat run without a virtual framebuffer, relay or GPU
+conversion; APPLaunch/LVGL 9.5 and Keyboard-Guide adapt to the 16bpp fbdev.
+The connector/mode (`DSI-1`, `320x170`) must match the Q panel; set
+`CPQ_EFI_VIDEO=""` to keep the upstream 32bpp XRGB8888 fbdev (Q-native apps
+that hardcode 32bpp/XRGB8888 must query `FBIOGET_VSCREENINFO` instead of
+assuming the format). Verified on Q (`7.2.11-arduino1+`) on 2026-12-25.
 
 Both boot schemes stay available:
 

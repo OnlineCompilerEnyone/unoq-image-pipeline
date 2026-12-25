@@ -5,9 +5,10 @@
 # The upstream image keeps its ESP in disk-sdcard.img1 (FAT32, mounted at
 # /boot/efi) and boots through systemd-boot entries under /loader/entries.
 # This stage installs the merged CardputerZeroQ DTB, adds a new boot entry
-# that points at it, switches the default entry to that driver scheme, and
-# sets the boot menu timeout to 0. The stock Debian entry is left untouched
-# as the default-device-tree fallback.
+# that points at it, appends the configured kernel ``video=`` option (RGB565
+# fbdev on Q) to that entry's options, switches the default entry to that
+# driver scheme, and sets the boot menu timeout to 0. The stock Debian entry
+# is left untouched as the default-device-tree fallback.
 #
 # It also installs /usr/local/bin/cardputerzeroq-boot-mode so the default
 # can be switched between the driver and stock schemes on a running device.
@@ -40,6 +41,14 @@ esac
     die "invalid CPQ_EFI_ENTRY: $CPQ_EFI_ENTRY"
 [[ "$CPQ_EFI_TIMEOUT" =~ ^(menu-force|menu-hidden|menu-disabled|[0-9]+)$ ]] ||
     die "invalid CPQ_EFI_TIMEOUT: $CPQ_EFI_TIMEOUT"
+
+CPQ_EFI_VIDEO="${CPQ_EFI_VIDEO:-}"
+if [ -n "$CPQ_EFI_VIDEO" ]; then
+    # A single kernel command-line token only: no whitespace, quotes or
+    # shell/video syntax beyond the video=<conn>:<mode>[-<bpp>] alphabet.
+    [[ "$CPQ_EFI_VIDEO" =~ ^video=[A-Za-z0-9_.:+,@=-]+$ ]] ||
+        die "invalid CPQ_EFI_VIDEO: $CPQ_EFI_VIDEO"
+fi
 
 BOOT_KVER="${KERNEL#linux-image-}"
 [ -n "$BOOT_KVER" ] || die "cannot derive the kernel version from KERNEL=$KERNEL"
@@ -152,10 +161,25 @@ log "Installing merged DTB on ESP"
 "${SUDO[@]}" cp "$MERGED_DTB" "$DTB_DIR/qrb2210-arduino-imola-cardputerzeroq.dtb"
 
 # Derive the driver entry from the stock boot-kernel entry so kernel/initrd
-# paths, options and machine-id stay in sync with the upstream layout.
+# paths, options and machine-id stay in sync with the upstream layout. Append
+# CPQ_EFI_VIDEO to the active options line (once; the stock entry is never
+# modified) so the DRM fbdev selects the requested format.
 sed -e '/^devicetree[[:space:]]/d' \
     -e 's|^title[[:space:]].*|title      Debian GNU/Linux 13 (trixie) - CardputerZeroQ|' \
-    "$STOCK_ENTRY" >"$TMP_DIR/$CPQ_EFI_ENTRY"
+    "$STOCK_ENTRY" | awk -v opt="$CPQ_EFI_VIDEO" '
+        /^options[[:space:]]/ {
+            if (opt != "" && index(" " $0 " ", " " opt " ") == 0)
+                $0 = $0 " " opt
+            print
+            seen = 1
+            next
+        }
+        { print }
+        END {
+            if (opt != "" && !seen)
+                print "options     " opt
+        }
+    ' >"$TMP_DIR/$CPQ_EFI_ENTRY"
 if [ -n "$(tail -c 1 "$TMP_DIR/$CPQ_EFI_ENTRY")" ]; then
     printf '\n' >>"$TMP_DIR/$CPQ_EFI_ENTRY"
 fi
@@ -190,6 +214,7 @@ log "Recording EFI boot provenance in /etc/buildinfo"
 buildinfo_compose "$ROOTFS_MNT/etc/buildinfo" "$BUILDINFO_CPQ_EFI_DROP" \
     "CPQ_EFI_DTB=/dtb/qcom/qrb2210-arduino-imola-cardputerzeroq.dtb" \
     "CPQ_EFI_ENTRY=$CPQ_EFI_ENTRY" \
+    "CPQ_EFI_VIDEO=$CPQ_EFI_VIDEO" \
     "CPQ_BOOT_TIMEOUT=$CPQ_EFI_TIMEOUT" \
     "CPQ_STOCK_ENTRY=$STOCK_ID" >"$TMP_DIR/buildinfo"
 "${SUDO[@]}" cp "$TMP_DIR/buildinfo" "$ROOTFS_MNT/etc/buildinfo"
@@ -197,4 +222,4 @@ buildinfo_compose "$ROOTFS_MNT/etc/buildinfo" "$BUILDINFO_CPQ_EFI_DROP" \
 "${SUDO[@]}" sync
 cleanup || die "failed to unmount ESP/rootfs"
 trap - EXIT
-log "EFI boot configured: default=$CPQ_EFI_ENTRY timeout=$CPQ_EFI_TIMEOUT stock=$STOCK_ID"
+log "EFI boot configured: default=$CPQ_EFI_ENTRY timeout=$CPQ_EFI_TIMEOUT stock=$STOCK_ID video=${CPQ_EFI_VIDEO:-<default>}"

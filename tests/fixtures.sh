@@ -1063,6 +1063,7 @@ CPQ_KVERS=old-kver
 CPQ_PATCHES=old-patch
 CPQ_EFI_DTB=/dtb/old.dtb
 CPQ_EFI_ENTRY=old.conf
+CPQ_EFI_VIDEO=video=old
 CPQ_BOOT_TIMEOUT=0
 CPQ_STOCK_ENTRY=old-stock.conf
 LAUNCHER_ADBD_BEFORE=enabled
@@ -1085,21 +1086,26 @@ mv -f "$B.tmp" "$B"
 assert_eq "CPQ_* rerun: CPQ_REPO replaced once" "1" "$(grep -c '^CPQ_REPO=' "$B")"
 assert_eq "CPQ_* rerun: CPQ_COMMIT updated" "new-commit" "$(buildinfo_value "$B" CPQ_COMMIT)"
 assert_eq "CPQ_* rerun: CPQ_EFI_DTB preserved" "/dtb/old.dtb" "$(buildinfo_value "$B" CPQ_EFI_DTB)"
+assert_eq "CPQ_* rerun: CPQ_EFI_VIDEO preserved" "video=old" "$(buildinfo_value "$B" CPQ_EFI_VIDEO)"
 assert_eq "CPQ_* rerun: no duplicate keys" "" "$(buildinfo_duplicate_keys "$B")"
 
 # Simulate stage 26 rerun from a file with duplicated EFI keys: replace the
 # EFI group, keep the driver keys and leave one copy of each EFI key.
 cat >>"$B" <<'EOF'
 CPQ_EFI_DTB=/dtb/old2.dtb
+CPQ_EFI_VIDEO=video=DSI-1:320x170-16
 EOF
 buildinfo_compose "$B" "$BUILDINFO_CPQ_EFI_DROP" \
     "CPQ_EFI_DTB=/dtb/qcom/qrb2210-arduino-imola-cardputerzeroq.dtb" \
     "CPQ_EFI_ENTRY=cardputerzeroq.conf" \
+    "CPQ_EFI_VIDEO=video=DSI-1:320x170-16" \
     "CPQ_BOOT_TIMEOUT=0" \
     "CPQ_STOCK_ENTRY=old-stock.conf" >"$B.tmp"
 mv -f "$B.tmp" "$B"
 assert_eq "EFI rerun: duplicated CPQ_EFI_DTB replaced once" "1" "$(grep -c '^CPQ_EFI_DTB=' "$B")"
+assert_eq "EFI rerun: duplicated CPQ_EFI_VIDEO replaced once" "1" "$(grep -c '^CPQ_EFI_VIDEO=' "$B")"
 assert_eq "EFI rerun: new DTB recorded" "/dtb/qcom/qrb2210-arduino-imola-cardputerzeroq.dtb" "$(buildinfo_value "$B" CPQ_EFI_DTB)"
+assert_eq "EFI rerun: video option recorded" "video=DSI-1:320x170-16" "$(buildinfo_value "$B" CPQ_EFI_VIDEO)"
 assert_eq "EFI rerun: driver key preserved" "new-commit" "$(buildinfo_value "$B" CPQ_COMMIT)"
 assert_eq "EFI rerun: no duplicate keys" "" "$(buildinfo_duplicate_keys "$B")"
 

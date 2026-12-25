@@ -15,7 +15,9 @@
 #     `timeout <CPQ_EFI_TIMEOUT>` lines (comment lines are ignored)
 #   - loader/entries/<CPQ_EFI_ENTRY> exists, its title mentions
 #     CardputerZeroQ, it has an active devicetree line pointing at the merged
-#     DTB, and its linux/initrd targets exist on the ESP
+#     DTB, its linux/initrd targets exist on the ESP, and when CPQ_EFI_VIDEO is
+#     set its active options include that token exactly once (Q 16bpp RGB565
+#     fbdev; empty CPQ_EFI_VIDEO keeps the upstream 32bpp default)
 #   - the stock boot-kernel entry for the pinned boot kernel (from
 #     work/upstream.env or cache/info.json) exists and has no active devicetree
 #     line; the stock DTB still exists
@@ -56,6 +58,7 @@ CACHE_DIR="${CACHE_DIR:-cache}"
 ESP_PARTITION="${ESP_PARTITION:-disk-sdcard.img1}"
 CPQ_EFI_ENTRY="${CPQ_EFI_ENTRY:-cardputerzeroq.conf}"
 CPQ_EFI_TIMEOUT="${CPQ_EFI_TIMEOUT:-0}"
+CPQ_EFI_VIDEO="${CPQ_EFI_VIDEO:-}"
 MERGED_DTB_REL="dtb/qcom/qrb2210-arduino-imola-cardputerzeroq.dtb"
 MERGED_DTB_ABS="/$MERGED_DTB_REL"
 STOCK_DTB_REL="dtb/qcom/qrb2210-arduino-imola.dtb"
@@ -314,6 +317,22 @@ else
             fail "entry '$key' target missing on ESP: $rel"
         fi
     done
+
+    if [ -n "$CPQ_EFI_VIDEO" ]; then
+        entry_options="$(awk '!/^[[:space:]]*#/ && $1 == "options" { $1 = ""; print }' "$entry")"
+        video_count="$(printf '%s\n' "$entry_options" |
+            tr -s '[:space:]' '\n' |
+            grep -c -x -F -- "$CPQ_EFI_VIDEO" || true)"
+        if [ "$video_count" -eq 1 ]; then
+            ok "options includes $CPQ_EFI_VIDEO"
+        elif [ "$video_count" -eq 0 ]; then
+            fail "entry options do not include $CPQ_EFI_VIDEO"
+        else
+            fail "entry options include $CPQ_EFI_VIDEO $video_count times (expected once)"
+        fi
+    else
+        note "CPQ_EFI_VIDEO is empty; upstream fbdev default (32bpp) is kept"
+    fi
 fi
 
 # --- Stock boot-kernel entry ------------------------------------------------
