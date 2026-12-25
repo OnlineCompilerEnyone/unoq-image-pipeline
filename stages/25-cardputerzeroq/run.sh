@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # 25-cardputerzeroq: build and install the CardputerZeroQ drivers from
-# m5stack-linux-dtoverlays (branch main, pinned by CPQ_REF) into the rootfs.
+# m5stack-linux-dtoverlays (CPQ_REF; default main = latest upstream) into the rootfs.
 #
 # The modules are built inside the arm64 chroot against the image's own
 # kernel headers (linux-headers-<kver> from the Arduino apt repo), with the
@@ -44,7 +44,7 @@ fi
 
 require_cmd git mount umount chroot mountpoint awk install
 [ -n "${CPQ_REPO_URL:-}" ] || die "CPQ_REPO_URL is not set"
-[ -n "${CPQ_REF:-}" ] || die "CPQ_REF is not set"
+CPQ_REF="${CPQ_REF:-main}"
 
 SUDO=()
 if [ "$(id -u)" -ne 0 ]; then
@@ -65,7 +65,7 @@ BOOT_KVER="${KERNEL#linux-image-}"
 EFI_WORK="$WORK_DIR/cardputerzeroq-efi"
 "${SUDO[@]}" rm -rf "$EFI_WORK"
 
-# --- Fetch the pinned driver source on the build host -----------------------
+# --- Fetch the driver source on the build host ------------------------------
 SRC="$WORK_DIR/cardputerzeroq-src"
 SPARSE_DIRS=(
     modules/CardputerQ
@@ -85,14 +85,14 @@ git -C "$SRC" checkout -q FETCH_HEAD
 CPQ_COMMIT="$(git -C "$SRC" rev-parse HEAD)"
 case "$CPQ_COMMIT" in
     "$CPQ_REF"*) ;;
-    *) warn "CPQ_REF $CPQ_REF resolved to $CPQ_COMMIT; pin a full commit for reproducible builds" ;;
+    *) log "CPQ_REF $CPQ_REF resolved to $CPQ_COMMIT (recorded as CPQ_COMMIT)" ;;
 esac
 for dir in "${SPARSE_DIRS[@]}"; do
     [ -f "$SRC/$dir/Makefile" ] || die "missing $dir/Makefile in $CPQ_REPO_URL@$CPQ_COMMIT"
 done
 log "Driver source: $CPQ_COMMIT"
 
-# Local backports on top of the pinned commit (kept small and recorded in
+# Local backports on top of the fetched commit (kept small and recorded in
 # /etc/buildinfo so the built driver source stays reproducible).
 PATCHES=()
 for patch in "$STAGE_DIR"/patches/*.patch; do

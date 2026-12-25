@@ -62,11 +62,12 @@ modified.
 - `stages/20-customize/{packages.list,files/,post-install.sh}`: the main
   places for product customization (the CardputerZeroQ driver stack is
   installed by stage 25).
-- `stages/25-cardputerzeroq/{run.sh,build-in-chroot.sh,patches/}`:
-  sparse-fetches the pinned `m5stack-linux-dtoverlays` `main` source
-  (`modules/CardputerQ`, `modules/tca8418-1.0`, `modules/jd9852a`,
+- `stages/25-cardputerzeroq/{run.sh,build-in-chroot.sh}` (plus optional `patches/`):
+  sparse-fetches `m5stack-linux-dtoverlays` at `CPQ_REF` (default `main` =
+  latest upstream; the resolved commit is recorded as `CPQ_COMMIT`; set a
+  full commit for reproducible builds) (`modules/CardputerQ`, `modules/tca8418-1.0`, `modules/jd9852a`,
   `modules/bq27220-1.0`, `modules/imu-1.0`, `modules/m5pmic`) on the host,
-  applies the local backports in `patches/`, mounts
+  applies any local backports in `patches/` (currently none), mounts
   the rootfs, and drives the upstream `modules/CardputerQ/Makefile`
   `install-drivers` target per kernel plus `install-dtbs`, `install-rules`
   and `install-uapi` inside the arm64 chroot (`ROOTFSPATH=/` and one
@@ -173,7 +174,7 @@ modified.
 ./tests/devcfg-fixtures.sh # root-free stage 28 devcfg XML patch/verify fixtures
 ./build.sh --list        # list stages
 ./build.sh --plan        # resolve the pinned release over the network, no download
-git ls-remote https://github.com/m5stack/m5stack-linux-dtoverlays.git main  # check CPQ_REF
+git ls-remote https://github.com/m5stack/m5stack-linux-dtoverlays.git main  # compare upstream main
 git ls-remote https://github.com/CardputerZero/launcher.git refs/heads/master  # check LAUNCHER_REF
 ./build.sh               # full build: ~30 GiB free, sudo, arm64 binfmt
 ./build.sh --only 30-clean
@@ -224,7 +225,7 @@ match the image request; run it as
 `sudo env LAUNCHER_MASK_LIGHTDM=no ./tests/verify-launcher.sh` when overriding
 the config default (as the full-build matrix does).
 
-Stage 25 needs network on the host (pinned driver fetch) and inside the
+Stage 25 needs network on the host (driver fetch) and inside the
 chroot (`apt-get`); both are available on the hosted runner.
 Stage 26 needs the merged DTB exported by stage 25 and loop-mounts both the
 ESP and rootfs; run them together or rerun `25-cardputerzeroq` before
@@ -290,12 +291,13 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
     `loader.conf` and the systemd-boot EFI variables via `bootctl`, because a
     menu-selected entry (`LoaderEntryDefault`) or timeout
     (`LoaderConfigTimeout`) overrides `loader.conf`.
-11. Keep the driver source pinned. `CPQ_REF` pins
-    `m5stack-linux-dtoverlays` `main` (currently
-    `ccc84b6392e4f37fa037205e7aa942042770f451`; the `cpQ` branch was merged
-    into `main`); bump it together with a verified build after checking
-    `git ls-remote <url> main`. Local backports live in
-    `stages/25-cardputerzeroq/patches/` and must be recorded; `/etc/buildinfo`
+11. Track the driver source explicitly. `CPQ_REF` selects the
+    `m5stack-linux-dtoverlays` ref (the `cpQ` branch was merged into `main`);
+    default `main` fetches the latest upstream commit on every build and
+    records the resolved commit as `CPQ_COMMIT` in `/etc/buildinfo`. Set
+    `CPQ_REF` to a full commit when a reproducible build is required. Optional
+    local backports live in `stages/25-cardputerzeroq/patches/` (currently
+    none) and must be recorded; `/etc/buildinfo`
     carries `CPQ_REPO`, `CPQ_COMMIT`, `CPQ_KVERS`, `CPQ_PATCHES` and the EFI
     keys `CPQ_EFI_DTB`, `CPQ_EFI_ENTRY`, `CPQ_EFI_VIDEO`, `CPQ_BOOT_TIMEOUT`
     and `CPQ_STOCK_ENTRY`.
@@ -414,7 +416,7 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
 - Stages that enter the arm64 chroot should use `lib/chroot.sh`: source
   `lib/common.sh` first, set `SUDO`, call `chroot_setup`, trap
   `chroot_teardown`, and run commands with `chroot_run`. `25-cardputerzeroq`
-  fetches the pinned driver source on the host and needs network inside the
+  fetches the driver source on the host and needs network inside the
   chroot for `apt-get`.
 - Multi-image stages must mount each image on its own mountpoint and unmount
   every mount from the EXIT trap. `26-efi-boot` mounts
@@ -563,11 +565,13 @@ hash; if neither exists the verifier warns and keeps the shadow-state checks).
   package). If a future module needs user-space libc headers, add `libc6-dev`
   through `CPQ_BUILD_PACKAGES` and expect a glibc upgrade; the stage reports
   any preinstalled package whose version changed.
-- The pinned driver source carries a small 7.2.11 backport for the PM4125
-  audio override (`pm4125_codec_free` hw_free guard) at
-  `modules/CardputerQ/audio/kernel/pm4125.c`. Upstream `pm4125.c` is unchanged
-  from the old `cpQ` branch; re-check the patch when bumping `CPQ_REF` and
-  remove it once upstream `main` contains the fix. The Raspberry Pi-only
+- The tracked driver source currently needs no local backports: the 7.2.11
+  PM4125 audio override guard (`pm4125_codec_free` hw_free guard in
+  `modules/CardputerQ/audio/kernel/pm4125.c`) was merged upstream (commit
+  `43ca211f42451d2bb75052a05616954ff748b6c8`, included in `main`), and
+  `stages/25-cardputerzeroq/patches/` is empty. If pinning `CPQ_REF` to an
+  older commit, re-check patches; record any future backport in `CPQ_PATCHES`.
+  The Raspberry Pi-only
   `tca8418_m5stack.dtbo` installed by `install-tca8418` is removed from
   `/boot/firmware/overlays/`; do not merge it into the QRB2210 DTB.
 - `27-launcher` builds the launcher `.deb` on the host by default. A clean

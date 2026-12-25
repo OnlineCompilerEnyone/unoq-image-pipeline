@@ -64,9 +64,9 @@ stages/
     packages.list            apt packages
     post-install.sh          runs inside the chroot
   25-cardputerzeroq/         build + install CardputerZeroQ drivers (arm64 chroot)
-    run.sh                   fetch pinned main source, mount rootfs, run chroot build
+    run.sh                   fetch main source at CPQ_REF, mount rootfs, run chroot build
     build-in-chroot.sh       apt deps, upstream install-drivers, depmod, purge
-    patches/                 local backports applied on top of CPQ_REF
+    patches/                 optional local backports on top of CPQ_REF (currently none)
   26-efi-boot/               merged DTB + systemd-boot entry on the ESP
     run.sh                   mount ESP + rootfs, install DTB/entry, set default
     files/usr/local/bin/     cardputerzeroq-boot-mode scheme switch
@@ -140,7 +140,7 @@ export LAUNCHER_SCONS="$HOME/launcher-venv/bin/scons"
 - ~30 GiB free disk (2.8 GB archive + 9.8 GB extracted rootfs + output),
   plus a few GiB for the launcher SDK BSP/build on the first run.
 - `sudo` for `mount`, `chroot`, `e2fsck`.
-- Network access for the upstream download, the pinned driver fetch on the
+- Network access for the upstream download, the driver fetch on the
   host, the launcher fetch/build on the host, and `apt-get` inside the arm64
   chroot (packages and kernel headers).
 - `fdtget`/`fdtoverlay` (from `device-tree-compiler`) for the DTB checks and
@@ -204,7 +204,7 @@ Edit `config/build.conf`:
 | `HOME_PARTITION` | `disk-sdcard.img3` (ext4 home partition mounted at `/home/arduino/`; stage 27 writes the launcher's per-user service link there) |
 | `CPQ_ENABLE` | `yes` to build and install the CardputerZeroQ drivers; `no` skips stage 25 |
 | `CPQ_REPO_URL` | driver source repository (`m5stack-linux-dtoverlays`) |
-| `CPQ_REF` | pinned full commit on `m5stack-linux-dtoverlays` `main` (the `cpQ` branch was merged into `main`); bump deliberately after `git ls-remote <url> main` |
+| `CPQ_REF` | branch or full commit on `m5stack-linux-dtoverlays` (default `main` = latest upstream; resolved commit is recorded as `CPQ_COMMIT` in `/etc/buildinfo`; set a full commit for reproducible builds) |
 | `CPQ_KVERS` | kernels to build for; empty = boot kernel from `info.json`; comma/space separated, must include the boot kernel |
 | `CPQ_KEEP_BUILD_DEPS` | `no` (default) purges the stage-added build packages (except runtime `kmod`); `yes` keeps everything for on-device rebuilds |
 | `CPQ_BUILD_PACKAGES` | extra space-separated apt packages for the driver build; purged unless `CPQ_KEEP_BUILD_DEPS=yes` |
@@ -271,7 +271,7 @@ silently follow `latest`: it can lag the `releases` array.
 3. **First-boot / services** — add commands to
    [stages/20-customize/post-install.sh](stages/20-customize/post-install.sh),
    which runs as root inside the image chroot.
-4. **CardputerZeroQ drivers** — configure the pinned driver stack with the
+4. **CardputerZeroQ drivers** — configure the driver stack (tracking upstream `main` by default) with the
    `CPQ_*` variables; stage
    [25-cardputerzeroq](stages/25-cardputerzeroq/run.sh) builds and installs
    it. See below.
@@ -294,10 +294,11 @@ set. Install only what you need.
 ### CardputerZeroQ drivers
 
 Stage [25-cardputerzeroq](stages/25-cardputerzeroq/run.sh) runs between
-customization and cleanup. It sparse-fetches the pinned
-`m5stack-linux-dtoverlays` `main` branch commit (`CPQ_REF`, currently
-`ccc84b6392e4f37fa037205e7aa942042770f451`; the `cpQ` branch was merged into
-`main`) on the host, loop-mounts the rootfs, and builds inside the arm64
+customization and cleanup. It sparse-fetches `m5stack-linux-dtoverlays`
+at `CPQ_REF` (default `main`, so each build gets the latest upstream commit;
+the resolved commit is recorded as `CPQ_COMMIT` in `/etc/buildinfo`; set
+`CPQ_REF` to a full commit for a reproducible build; the `cpQ` branch was
+merged into `main`) on the host, loop-mounts the rootfs, and builds inside the arm64
 chroot against the image's own kernel headers (`linux-headers-<kver>` from the
 Arduino apt repo), so the modules' `vermagic` matches the kernel the image
 boots. It needs network on the host for the git fetch and inside the chroot
@@ -313,14 +314,14 @@ The sparse checkout fetches only the modules stage 25 builds:
 `modules/CardputerQ`, `modules/tca8418-1.0`, `modules/jd9852a`,
 `modules/bq27220-1.0`, `modules/imu-1.0` and `modules/m5pmic`.
 
-The pinned commit is patched with the small backports under
-`stages/25-cardputerzeroq/patches/` before the build. Currently this is the
-7.2.11 `pm4125_codec_free` guard against a repeated `hw_free` on a
-DAPM-driven route change, applied to
-`modules/CardputerQ/audio/kernel/pm4125.c`; applied patches are recorded as
-`CPQ_PATCHES` in `/etc/buildinfo`. Upstream `pm4125.c` is unchanged from the
-old `cpQ` branch, so the backport still applies; drop it once upstream `main`
-contains the fix.
+Optional local backports under `stages/25-cardputerzeroq/patches/` are
+applied to the fetched commit before the build and recorded as `CPQ_PATCHES`
+in `/etc/buildinfo`; currently there are none (`CPQ_PATCHES=none`). The
+previous 7.2.11 `pm4125_codec_free` guard against a repeated `hw_free` on a
+DAPM-driven route change was merged upstream (commit
+`43ca211f42451d2bb75052a05616954ff748b6c8`, included in `main`);
+upstream `modules/CardputerQ/audio/kernel/pm4125.c` already returns early
+when no stream is attached and clears `sruntime` after removal.
 
 Build dependencies are installed inside the chroot: `gcc`, `make`, `cpp`,
 `device-tree-compiler`, `kmod` and `linux-headers-<kver>` for each kernel,

@@ -106,11 +106,12 @@ the flasher programs the SPI devcfg required by the CardputerQ M5IO-HUB.
    `tests/size-report.sh` and the full-build assertions rather than
    `/etc/buildinfo` (the stage is root-free and does not mount the rootfs).
 5. **Pinned inputs.** `UPSTREAM_VERSION` + `UPSTREAM_SHA256` are checked
-   against `info.json`; a mismatch fails the build. `CPQ_REF` pins the
-   CardputerZeroQ driver source on `m5stack-linux-dtoverlays` `main`; bump it
-   together with a verified build after checking `git ls-remote <url> main`.
-   Local backports live in `stages/25-cardputerzeroq/patches/` and are
-   recorded as `CPQ_PATCHES`.
+   against `info.json`; a mismatch fails the build. `CPQ_REF` selects the
+   CardputerZeroQ driver source on `m5stack-linux-dtoverlays` (default `main`
+   = latest upstream; the resolved commit is recorded as `CPQ_COMMIT`; set a
+   full commit for reproducible builds). Optional local backports live in
+   `stages/25-cardputerzeroq/patches/` (currently none) and are recorded as
+   `CPQ_PATCHES`.
    `CPQ_DEVCFG_SPI_SHA256` pins the Arduino `devcfg_SPI.mbn` payload; stage 28
    refuses to install an asset whose SHA256 differs and the verifier reports
    the same pin.
@@ -250,7 +251,7 @@ with `policy-rc.d`, then calls `chroot_run` to execute
 `stages/25-cardputerzeroq/build-in-chroot.sh` inside the chroot. An EXIT
 trap calls `chroot_teardown`, which restores the replaced files and unmounts
 in reverse order. The stage needs network on the host (sparse git fetch of
-the pinned driver source into `work/cardputerzeroq-src`) and inside the
+the driver source at `CPQ_REF`, default `main`, into `work/cardputerzeroq-src`) and inside the
 chroot (`apt-get`). It writes no new state file; its output is the modified
 rootfs, the replaced `/etc/buildinfo` `CPQ_*` driver lines and the merged boot-kernel DTB
 handed to stage 26 in `work/cardputerzeroq-efi/`. `CPQ_ENABLE=no` makes it
@@ -324,21 +325,25 @@ keeps **CardputerZeroQ** for the product, stage, config and EFI names (stage
 `25-cardputerzeroq`, `CPQ_*`, `cardputerzeroq.conf`,
 `qrb2210-arduino-imola-cardputerzeroq.dtb` and the boot-entry title).
 
-**Source and pinning.** `run.sh` sparse-fetches `m5stack-linux-dtoverlays`
+**Source and tracking.** `run.sh` sparse-fetches `m5stack-linux-dtoverlays`
 `main` at `CPQ_REF` on the host (the `cpQ` branch was merged into `main`;
-currently `ccc84b6392e4f37fa037205e7aa942042770f451`) into
+default `CPQ_REF=main` resolves the latest upstream commit on every build,
+recorded as `CPQ_COMMIT`; set a full commit for reproducible builds) into
 `work/cardputerzeroq-src`. The sparse checkout contains only the modules the
 build needs: `modules/CardputerQ`, `modules/tca8418-1.0`, `modules/jd9852a`,
 `modules/bq27220-1.0`, `modules/imu-1.0` and `modules/m5pmic`. `run.sh`
-resolves the commit, warns if `CPQ_REF` is not a full commit, applies local
-backports from `stages/25-cardputerzeroq/patches/`, and copies the modules
+resolves the commit, logs the resolved `CPQ_COMMIT` when `CPQ_REF` is a
+branch, applies local
+backports from `stages/25-cardputerzeroq/patches/` (currently none), and copies the modules
 tree into the chroot. Bump `CPQ_REF` only together with a verified build,
-after checking `git ls-remote <url> main`. The only current backport is the
-7.2.11 `pm4125_codec_free` guard against removing a stale SoundWire stream on
-a repeated `hw_free`, applied to `modules/CardputerQ/audio/kernel/pm4125.c`.
-Upstream `pm4125.c` is unchanged from the old `cpQ` branch, so the backport
-still applies; drop it once upstream `main` contains the fix. Applied
-patches are recorded as `CPQ_PATCHES` in `/etc/buildinfo`.
+after checking `git ls-remote <url> main`; when tracking `main`, the resolved
+commit is recorded in `/etc/buildinfo`. The previous 7.2.11
+`pm4125_codec_free` guard against removing a stale SoundWire stream on a
+repeated `hw_free` was merged upstream (commit
+`43ca211f42451d2bb75052a05616954ff748b6c8`, included in `main`);
+upstream `modules/CardputerQ/audio/kernel/pm4125.c` already returns early
+when no stream is attached and clears `sruntime` after removal. Applied
+patches, if any, are recorded as `CPQ_PATCHES` in `/etc/buildinfo`.
 
 **Kernels.** The boot kernel is derived from the `KERNEL` field selected from
 `info.json` (`linux-image-7.2.11-arduino1+` → `7.2.11-arduino1+`). It is
